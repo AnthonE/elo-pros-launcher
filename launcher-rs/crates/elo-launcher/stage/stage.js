@@ -21,10 +21,13 @@ let lines = [];
 let speaking = false;
 let cardTimer = 0;
 let captionTimer = 0;
+let goneTimer = 0;
 let lineFace = null;
 // The line playing now stops through this; `cut` marks that it was stopped.
 let stopNow = null;
 let cut = false;
+// A person is the avatar right now (`you.js`, on the desk).
+let you = false;
 
 const PREVIEW = q.get('preview') === '1';
 const hub = connect({
@@ -33,6 +36,11 @@ const hub = connect({
   onEvent,
   onStatus(up, why) {
     if (why) return hint(why, true);
+    // The stage on this machine has gone: rather than a body that has stopped
+    // moving, say be right back, until it is there and says how things stand.
+    // One clock from when it went, however often the page tries again.
+    if (up) { clearTimeout(goneTimer); goneTimer = 0; }
+    else if (!goneTimer && config.name) goneTimer = setTimeout(() => { hush(); caption(''); layout('brb'); }, 10000);
     hint(up ? '' : 'waiting for the stage on this machine…');
   },
 });
@@ -71,6 +79,21 @@ function onEvent(ev) {
     case 'move':
       avatar?.play?.(ev.name);
       break;
+    // A person moving the body: `on`, then frames. The mouth is theirs unless
+    // a line is being said.
+    case 'you':
+      if (you !== ev.on) { you = ev.on; plate(); }
+      if ('talk' in ev) {
+        avatar?.setYou?.(ev, !speaking);
+        if (!speaking) {
+          avatar?.setTalking?.(ev.talk);
+          avatar?.setLevel(ev.mouth ? ev.mouth[1] : 0);
+        }
+      } else if (!ev.on) {
+        avatar?.setYou?.(null, false);
+        if (!speaking) { avatar?.setTalking?.(false); avatar?.setLevel(0); }
+      }
+      break;
     case 'layout':
       live.layout = ev.name;
       layout(ev.name);
@@ -88,10 +111,17 @@ function onEvent(ev) {
   }
 }
 
-function applyConfig() {
+// The name, and what is behind it. "AI agent" comes off while a person is the
+// one moving and speaking; a label they wrote themselves stays.
+function plate() {
   $('name').textContent = config.name || '';
   $('brb-name').textContent = config.name || '';
-  $('label').textContent = config.name ? (config.label ?? 'AI agent') : '';
+  const label = config.label ?? 'AI agent';
+  $('label').textContent = config.name && !(you && !speaking && label === 'AI agent') ? label : '';
+}
+
+function applyConfig() {
+  plate();
   if (/^#[0-9a-f]{6}$/i.test(config.accent || '')) body.style.setProperty('--accent', config.accent);
   const key = JSON.stringify(config.model || null);
   if (key !== modelKey) {
@@ -101,6 +131,8 @@ function applyConfig() {
 }
 
 function applyLive() {
+  you = !!live.you;
+  plate();
   layout(live.layout || 'corner');
   card(live.card && live.card.until * 1000 > Date.now() ? live.card : null);
   avatar?.setLook(live.look || 'viewer');
@@ -173,8 +205,9 @@ addEventListener('pointerdown', () => ctx(), { once: true });
 
 async function nextLine() {
   const ev = lines.shift();
-  if (!ev) { speaking = false; avatar?.setTalking?.(false); return; }
+  if (!ev) { speaking = false; avatar?.setTalking?.(false); plate(); return; }
   speaking = true;
+  plate();
   avatar?.setTalking?.(true);
   clearTimeout(captionTimer);
   quote(ev.quote);

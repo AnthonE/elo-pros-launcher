@@ -7,6 +7,8 @@ export {
   // overlays, its pose, and its own animation clips.
   Mesh, PlaneGeometry, MeshStandardMaterial, MeshBasicMaterial, CanvasTexture, Quaternion,
   Color, AnimationMixer, LoopRepeat,
+  // The anime look (`anime.js`): two tones, and a line drawn from inside.
+  MeshToonMaterial, DataTexture, RGBAFormat, NearestFilter, BackSide,
 } from 'three';
 export { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 export {

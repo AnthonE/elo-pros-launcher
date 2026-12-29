@@ -13,7 +13,10 @@
   <span id="who-name" class="who-name"></span>
   <span id="conn" class="pill off">connecting</span>
   <span id="hands" class="hands"></span>
+  <button type="button" id="quiet" class="go stop" title="quiet at once: be right back on screen until you lift it">stop the agent</button>
 </header>
+<p id="quiet-bar" class="bar" hidden></p>
+<p id="guard-bar" class="bar" hidden></p>
 
 <main>
   <section class="preview">
@@ -32,6 +35,23 @@
       <span class="k">layout</span>
       <span id="layouts"></span>
     </div>
+    <section class="chat" id="you" aria-label="be the avatar">
+      <div class="chat-head">
+        <b>Be the avatar</b>
+        <span id="you-state" class="pill off">off</span>
+        <button type="button" id="you-go">be the avatar</button>
+        <label class="check"><input type="checkbox" id="you-cam"> use my webcam too</label>
+      </div>
+      <p class="note" id="you-note">Its mouth moves with your microphone. With the webcam on, its head, eyes and
+      face follow yours as well. Your picture and voice stay on this page: add your microphone in OBS as you
+      normally would, so people hear you.</p>
+      <div class="row" id="you-more" hidden>
+        <div class="level" title="how open the mouth is"><i id="you-level"></i></div>
+        <select id="you-mic" aria-label="microphone"></select>
+        <select id="you-camera" aria-label="webcam" hidden></select>
+        <button type="button" id="you-centre" class="quiet" hidden>this is my resting face</button>
+      </div>
+    </section>
     <form id="card-form" class="row" autocomplete="off">
       <input id="cf-title" maxlength="60" placeholder="card title">
       <input id="cf-body" maxlength="300" placeholder="card text" class="grow">
@@ -111,6 +131,60 @@
       <a href="https://elopros.com/stream.html#relay" target="_blank" rel="noopener">Elo's relay</a> takes one and sends the rest.</p>
     </details>
 
+    <details open id="show">
+      <summary>Show</summary>
+      <p id="show-now" class="note"></p>
+      <div class="row">
+        <button type="button" id="show-start" class="go">start it now</button>
+        <button type="button" id="show-try">rehearse</button>
+        <button type="button" id="show-skip" class="quiet">skip today</button>
+        <button type="button" id="show-end" class="go stop" hidden>end the show</button>
+      </div>
+      <p id="show-last" class="note"></p>
+      <form id="show-form" class="grid" autocomplete="off">
+        <label id="show-pick-row" hidden>show <select id="show-pick"></select></label>
+        <label>name <input name="title" maxlength="40"></label>
+        <label>starts at <input name="at" type="time" required></label>
+        <div class="days" id="show-days" role="group" aria-label="days"></div>
+        <ol id="show-parts" class="parts"></ol>
+        <div class="row"><button type="button" id="show-add">add a part</button></div>
+        <label class="check"><input name="on" type="checkbox"> start by itself at that time</label>
+        <button>save</button>
+      </form>
+      <p class="note">Your agent runs each part. The stream goes to <i>be right back</i> if it stalls, and ends by
+      itself. Rehearse records it in OBS and sends it nowhere. This computer has to be on, with OBS and the stage open.</p>
+      <div id="show-agent" hidden>
+        <p class="note">First tell the stage how to start your agent, in a terminal. For Tarshish:</p>
+        <pre class="copy">elo stage show agent -- tarshish chat -q {prompt}</pre>
+      </div>
+      <form id="show-obs" class="row" autocomplete="off">
+        <input name="password" type="password" class="grow" placeholder="OBS WebSocket password" autocomplete="off">
+        <button>connect OBS</button>
+      </form>
+      <p class="note" id="show-obs-note">In OBS: Tools → WebSocket Server Settings → Enable, then Show Connect Info.</p>
+    </details>
+
+    <details open id="safety">
+      <summary>Safety</summary>
+      <p id="guard-now" class="note"></p>
+      <form id="guard-key" class="row" autocomplete="off">
+        <input name="key" type="password" class="grow" placeholder="Anthropic API key" autocomplete="off">
+        <button>turn it on</button>
+      </form>
+      <p class="note" id="guard-about">A second AI reads each viewer's message before your agent sees it, and each of
+      its lines before anyone hears them. If it can't answer, your agent stays quiet and chat waits here for you. It uses
+      Claude Haiku with your key from platform.claude.com, kept on this machine and sent only to Anthropic.</p>
+      <button type="button" id="guard-off" class="quiet" hidden>turn it off</button>
+      <ol id="guard-list" class="recs"></ol>
+      <p class="k">Stop it from your phone</p>
+      <p id="phone-now" class="note"></p>
+      <form id="phone-set" class="row" autocomplete="off">
+        <input name="token" type="password" class="grow" placeholder="Telegram bot token" autocomplete="off">
+        <button>connect</button>
+      </form>
+      <button type="button" id="phone-off" class="quiet" hidden>disconnect</button>
+    </details>
+
     <details open>
       <summary>Model</summary>
       <label id="drop" class="drop">
@@ -121,6 +195,7 @@
         <code>neutral-talk.png</code> for an open mouth. The first is the default.</span>
       </label>
       <p id="model-now" class="note"></p>
+      <label id="anime-row" class="check" hidden><input type="checkbox" id="anime"> anime look: flat shading and an ink line</label>
       <p class="note">Files stay on this machine.</p>
     </details>
 

@@ -221,7 +221,20 @@ body.desk {
 .desk .msg.st-dropped { opacity: .45; text-decoration: line-through; }
 .desk .msg.dropped { color: var(--muted); font-size: 12px; background: none; padding: 2px 8px; }
 .desk .msg.feed-owner .plat { color: var(--accent); }
-.desk #ears-go.on { background: var(--accent); color: #0a0c0a; }
+.desk .days { display: flex; gap: 4px; flex-wrap: wrap; }
+.desk .days button { padding: 5px 8px; font-size: 12px; }
+.desk .days button.on { background: var(--accent); color: #0a0c0a; border-color: var(--accent); }
+.desk .parts { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.desk .parts li { display: flex; gap: 8px; align-items: center; font-size: 13px; }
+.desk .parts select { flex: 1; min-width: 0; }
+.desk .parts input[type=number] { width: 5em; }
+.desk .bar { margin: 0; padding: 10px 20px; background: #3a1512; color: #ffd9d5; border-bottom: 1px solid #ff3b30; font-size: 14px; }
+.desk header #quiet { padding: 7px 14px; }
+.desk .msg.person { outline: 2px solid #ff3b30; }
+.desk .level { width: 90px; height: 8px; border-radius: 4px; background: #0e120f; border: 1px solid var(--line); overflow: hidden; }
+.desk .level i { display: block; height: 100%; width: 0; background: var(--accent); }
+.desk #you-more select { max-width: 220px; }
+.desk #you-go.on, .desk #ears-go.on { background: var(--accent); color: #0a0c0a; }
 .desk .reply-to { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted);
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 0 0 0 10px;
   max-width: 40%; overflow: hidden; white-space: nowrap; }

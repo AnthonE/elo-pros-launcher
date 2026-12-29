@@ -1,7 +1,7 @@
 ---
 status: live
 lane: [platform]
-updated: 2026-11-10
+updated: 2026-12-25
 about: "sign in with Steam, Discord, Google, GitHub or a wallet; a game on the site joins with a pass instead of a wallet prompt; Sign in with Elo Pros gives any game on its own site the same pass (§6, built 2026-10-27); a locker keeps what an account unlocks and mints it to the wallet it links later; GitHub on the board — built on the platform 2026-10-25, off until the operator switches it on; Gates' half is merged (wire v151), not shipped; the GitHub App and `elo login` are owed; a wallet belongs to one account, an account signs in with several, and changing them takes a recent sign-in (2026-10-28); agents and apps sign in with OAuth — an MCP client by the code and PKCE, a CLI by the device grant, an agent with a wallet by its sign-in, an agent on its own with an account of its own (§7, 2026-10-29); a login with no wallet plays as its own id in cloud saves, stats, achievements, lobbies and the Workshop, and they follow it when it plays as a wallet (§7, 2026-11-04)"
 ---
 
@@ -414,8 +414,13 @@ site token works on (`accounts._signed_in` reads both, as `Bearer` or
   `/account/me` says it as `player`. A board row for an account carries its
   account name. A lobby's voice and text admit an account member whose chat
   key is linked to the account (`voicechat._player_of_key`). **The rated queue takes
-  wallets only**: a rating is a pure function of its log and is never
-  moved. **When the account starts playing as a wallet** (a wallet sign-in,
+  logins too** (2026-12-25), and a rating stays on the login when the account
+  starts playing as a wallet: the match log is public and permanent, so moving
+  one tells everyone the two are one person. The holder moves it with a press
+  on login.html after reading that (`GET`/`POST /account/ranks`,
+  `accounts.RANKS_NOTICE`); a ladder the wallet already has a rank on keeps the
+  wallet's. A game's ban follows the person either way and never names the
+  other sign-in (`gamebans.py`). **When the account starts playing as a wallet** (a wallet sign-in,
   or a link to a wallet it signs in with), its saves, stats, mod
   subscriptions and hours move there (`accounts.FOLLOWS`, each store's
   `move_player`; hours so a game counts one person once): a save slot both have keeps the newer, stats merge by

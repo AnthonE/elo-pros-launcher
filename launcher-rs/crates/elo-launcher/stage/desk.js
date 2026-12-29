@@ -3,6 +3,7 @@
 // model, set how it looks and sounds, and keep a hand on chat.
 
 import { connect, post, KEY, fileUrl } from './link.js';
+import { You } from './you.js';
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, { dataset, ...props } = {}, kids = []) => {
@@ -66,6 +67,16 @@ const hub = connect({
       sayingNow.delete(ev.id);
     } else if (ev.t === 'hush') {
       sayingNow.clear();
+    } else if (ev.t === 'guard') {
+      live.guard = ev.guard;
+      safetyRender();
+    } else if (ev.t === 'show') {
+      live.show = ev.show;
+      live.last_show = ev.last;
+      showNow();
+    } else if (ev.t === 'quiet') {
+      live.quiet = ev.by;
+      safetyRender();
     } else if (ev.t === 'live') {
       liveRender(ev.live);
     } else if (ev.t === 'youtube') {
@@ -83,6 +94,8 @@ const hub = connect({
       live[{ layout: 'layout', look: 'look', expression: 'expression' }[ev.t]] = ev.name || ev.at;
       marks();
     } else if (ev.t === 'error') {
+      // Thirty frames a second would say it thirty times.
+      if (/being the avatar/.test(ev.why)) youStop();
       toast(ev.why);
     }
   },
@@ -135,6 +148,10 @@ function render() {
   $('model-now').textContent = !m ? 'No model yet.'
     : m.kind === 'vrm' || m.kind === 'glb' ? `Now: ${m.file}`
     : `Now: pictures — ${Object.keys(m.files || {}).filter((k) => !k.endsWith('-talk')).join(', ')}`;
+  $('anime-row').hidden = m?.kind !== 'glb';
+  $('anime').checked = m?.look === 'anime';
+  safetyRender();
+  showRender();
   voiceRender();
   chatSettings();
   chatStatus();
@@ -260,8 +277,9 @@ function chatList() {
     if (m.state === 'new' || m.state === 'read') {
       acts.append(el('button', { type: 'button', className: 'quiet', textContent: 'answer', onclick: () => reply(m) }));
     }
-    const label = { new: 'waiting', held: 'held', read: 'read by agent', dropped: 'taken down' }[m.state] || m.state;
-    box.append(el('li', { className: 'msg st-' + m.state }, [
+    const held = { person: 'may need a person: please read', unchecked: 'held: not checked' }[m.flag] || 'held';
+    const label = { new: 'waiting', held, read: 'read by agent', dropped: 'taken down' }[m.state] || m.state;
+    box.append(el('li', { className: `msg st-${m.state}${m.flag === 'person' ? ' person' : ''}` }, [
       el('span', { className: 'plat', textContent: m.platform }),
       el('b', { textContent: m.from }),
       ...(BADGES[m.badge] ? [el('span', { className: 'badge', textContent: BADGES[m.badge] })] : []),
@@ -450,6 +468,265 @@ async function send(chunks, rate) {
   const r = await post('/ears', wav(chunks, rate), 'audio/wav');
   if (r.t === 'error' && !/too short/.test(r.why || '')) toast(r.why, 4000);
 }
+
+// ── you as the avatar ───────────────────────────────────────────────────────
+
+let you = null;
+let youSaid = '';   // what the webcam is doing, while it starts
+const kept = (k, v) => { try { return v === undefined ? localStorage.getItem('you.' + k) || '' : localStorage.setItem('you.' + k, v); } catch (_) { return ''; } };
+$('you-cam').checked = kept('cam') === '1';
+
+function youRender(seen) {
+  const cam = !!you?.cam;
+  $('you-go').textContent = you ? 'stop' : 'be the avatar';
+  $('you-go').classList.toggle('on', !!you);
+  $('you-more').hidden = !you;
+  $('you-camera').hidden = $('you-centre').hidden = !cam;
+  const say = !you ? 'off' : youSaid || (!cam ? 'you: microphone' : {
+    no: "you: can't see your face", resting: 'you: look ahead, face relaxed',
+  }[seen] || 'you: microphone and webcam');
+  if ($('you-state').textContent !== say) $('you-state').textContent = say;
+  $('you-state').className = 'pill ' + (you ? 'on' : 'off');
+}
+
+async function youDevices() {
+  const all = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+  for (const [id, kind, key] of [['you-mic', 'audioinput', 'mic'], ['you-camera', 'videoinput', 'camera']]) {
+    const list = all.filter((d) => d.kind === kind && d.deviceId);
+    $(id).replaceChildren(...list.map((d) => new Option(d.label || kind, d.deviceId)));
+    if (list.some((d) => d.deviceId === kept(key))) $(id).value = kept(key);
+  }
+}
+
+// A device picked before may be unplugged now: then any will do.
+async function withDevice(key, open) {
+  const id = kept(key);
+  try { return await open(id); } catch (e) {
+    if (!id || e?.name !== 'OverconstrainedError') throw e;
+    kept(key, '');
+    return open('');
+  }
+}
+
+async function youStart() {
+  const y = new You((op) => hub.send(op), ({ open, face }) => {
+    $('you-level').style.width = Math.round(open * 100) + '%';
+    if (you === y) youRender(face);
+  });
+  try {
+    await withDevice('mic', (id) => y.start(id));
+  } catch (e) {
+    y.stop();
+    return toast('The microphone didn’t open: ' + (e?.message || e), 5000);
+  }
+  you = y;
+  youRender();
+  if ($('you-cam').checked) await youCam();
+  youDevices();
+}
+
+async function youCam() {
+  const y = you;
+  if (!y) return;
+  try {
+    await withDevice('camera', (id) => y.webcam($('you-cam').checked, id, (say) => { youSaid = say; youRender(); }));
+  } catch (e) {
+    $('you-cam').checked = false;
+    toast('The webcam didn’t start: ' + (e?.message || e), 6000);
+  }
+  youSaid = '';
+  youRender();
+}
+
+function youStop() {
+  you?.stop();
+  you = null;
+  youSaid = '';
+  $('you-level').style.width = '0';
+  youRender();
+}
+
+$('you-go').onclick = () => (you ? youStop() : youStart());
+$('you-cam').onchange = async () => {
+  kept('cam', $('you-cam').checked ? '1' : '');
+  if (you) { await youCam(); youDevices(); }
+};
+$('you-mic').onchange = async (e) => { kept('mic', e.target.value); youStop(); await youStart(); };
+$('you-camera').onchange = async (e) => { kept('camera', e.target.value); await youCam(); };
+$('you-centre').onclick = () => { you?.centre(); toast('Look straight ahead and relax your face for a second.'); };
+
+// ── safety: the check, the stop, the phone ──────────────────────────────────
+
+let phoneCode = null;
+
+function safetyRender() {
+  const by = live.quiet;
+  $('quiet').textContent = by ? 'let it go on' : 'stop the agent';
+  $('quiet').classList.toggle('stop', !by);
+  $('quiet-bar').hidden = !by;
+  $('quiet-bar').textContent = by ? `Stopped from ${by}. Viewers see be right back.` : '';
+  const g = config.guard || {};
+  const on = g.engine && g.engine !== 'none';
+  const down = live.guard?.down;
+  $('guard-bar').hidden = !(on && down);
+  $('guard-bar').textContent = on && down
+    ? `The safety check isn't answering: ${down}. Your agent stays quiet, and chat waits below for you.` : '';
+  $('guard-now').textContent = !on ? 'The safety check is off.'
+    : g.engine === 'claude' ? 'The safety check is on, with Claude.' : 'The safety check is on, with the command set on this machine.';
+  $('guard-key').hidden = !!on;
+  $('guard-key').key.placeholder = g.key ? 'key saved: press turn it on, or paste a new one' : 'Anthropic API key';
+  $('guard-off').hidden = !on;
+  const stopped = live.guard?.stopped || [];
+  $('guard-list').replaceChildren(...[...stopped].reverse().slice(0, 8).map((s) => el('li', {
+    textContent: `stopped a ${s.what}, ${s.why}: “${s.text}”`,
+  })));
+  const p = config.phone || {};
+  if (p.paired) phoneCode = null;
+  $('phone-now').textContent = p.paired ? `Your phone is connected through @${p.bot} on Telegram.`
+    : phoneCode ? `Now send ${phoneCode} to @${p.bot} in Telegram.`
+    : 'In Telegram, open @BotFather, send /newbot, and paste the token it gives you. Make one just for this.';
+  $('phone-set').hidden = !!p.paired;
+  $('phone-off').hidden = !p.paired;
+}
+
+$('quiet').onclick = async () => {
+  const r = await post('/quiet', { on: !live.quiet });
+  if (r.t === 'error') toast(r.why);
+};
+$('guard-key').onsubmit = async (e) => {
+  e.preventDefault();
+  const key = e.target.key.value.trim();
+  e.target.key.value = '';
+  if (!key && !config.guard?.key) return toast('Paste your Anthropic API key first.');
+  toast('asking it one question…', 0);
+  const r = await post('/guard', { engine: 'claude', key });
+  toast(r.t === 'error' ? r.why : 'the safety check is on', 5000);
+};
+$('guard-off').onclick = async () => {
+  const r = await post('/guard', { engine: 'none' });
+  toast(r.t === 'error' ? r.why : 'the safety check is off');
+};
+$('phone-set').onsubmit = async (e) => {
+  e.preventDefault();
+  const token = e.target.token.value.trim();
+  if (!token) return;
+  e.target.token.value = '';
+  const r = await post('/phone', { token });
+  if (r.t === 'error') return toast(r.why, 6000);
+  phoneCode = r.code;
+  config.phone = { bot: r.bot, paired: false };
+  safetyRender();
+};
+$('phone-off').onclick = () => post('/phone', {});
+
+// ── the show ───────────────────────────────────────────────────────────────
+
+const DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+// What the form starts from when there is no show yet.
+const EVENING = { name: 'Evening show', at: '20:00', days: ['mon', 'wed', 'fri'], on: false,
+  parts: [{ kind: 'chat', minutes: 15 }, { kind: 'gates', minutes: 60 }, { kind: 'chat', minutes: 15 }] };
+let showEdit = null;    // the show in the form, as it stands there
+let showDirty = false;
+
+function showNow() {
+  const s = live.show;
+  const conf = config.show || {};
+  const left = s && s.until ? Math.max(0, Math.ceil((s.until - Date.now() / 1000) / 60)) : 0;
+  $('show-now').textContent = s
+    ? `${s.name}${s.rehearse ? ' (rehearsal)' : ''}: ${s.part}${left ? `, ${left} minute${left > 1 ? 's' : ''} left` : ''}.${s.note ? ` Note: ${s.note}.` : ''}`
+    : conf.next ? `Next: ${conf.next.name}, ${conf.next.day} at ${conf.next.at}.`
+    : conf.shows?.length ? 'No show is set to start by itself.' : 'No show yet. Here is one to start from.';
+  for (const id of ['show-start', 'show-try']) $(id).hidden = !!s || !conf.shows?.length;
+  $('show-skip').hidden = !!s || conf.next?.day !== 'today';
+  $('show-end').hidden = !s;
+  $('show-last').textContent = !s && live.last_show ? live.last_show : '';
+}
+setInterval(() => { if (live.show) showNow(); }, 15000);
+
+function showRender() {
+  const conf = config.show || {};
+  const list = conf.shows || [];
+  $('show-agent').hidden = !!conf.agent;
+  $('show-obs').password.placeholder = conf.obs_password ? 'password saved: paste a new one to replace it' : 'OBS WebSocket password';
+  $('show-pick-row').hidden = list.length < 2;
+  const pick = $('show-pick');
+  pick.replaceChildren(...list.map((s) => new Option(s.name, s.id)));
+  if (!showDirty) {
+    const was = list.find((s) => s.id === showEdit?.id) || list[0] || EVENING;
+    showEdit = structuredClone(was);
+    showForm();
+  }
+  if (showEdit?.id) pick.value = showEdit.id;
+  showNow();
+}
+
+function showForm() {
+  const f = $('show-form');
+  const e = showEdit;
+  f.title.value = e.name;
+  f.at.value = e.at;
+  f.on.checked = !!e.on;
+  $('show-days').replaceChildren(...DAYS.map((d) => el('button', {
+    type: 'button', textContent: d, className: e.days.includes(d) ? 'on' : '', ariaPressed: String(e.days.includes(d)),
+    onclick: () => { e.days = e.days.includes(d) ? e.days.filter((x) => x !== d) : [...e.days, d]; showTouched(); showForm(); },
+  })));
+  const kinds = config.show?.kinds || [];
+  $('show-parts').replaceChildren(...e.parts.map((p, i) => {
+    const kind = el('select', { ariaLabel: `part ${i + 1}`, onchange: (x) => { e.parts[i] = { kind: x.target.value, minutes: p.minutes }; showTouched(); } },
+      [...kinds.map((k) => new Option(k.name, k.id)), ...(p.kind === 'own' ? [new Option(p.name || 'your own', 'own')] : [])]);
+    kind.value = p.kind;
+    return el('li', {}, [
+      kind,
+      el('input', { type: 'number', min: 1, max: 240, value: p.minutes, ariaLabel: `minutes of part ${i + 1}`,
+        oninput: (x) => { p.minutes = Number(x.target.value); showTouched(); } }),
+      el('span', { textContent: 'min' }),
+      el('button', { type: 'button', className: 'quiet', textContent: '×', title: 'take this part out', disabled: e.parts.length < 2,
+        onclick: () => { e.parts.splice(i, 1); showTouched(); showForm(); } }),
+    ]);
+  }));
+}
+function showTouched() { showDirty = true; }
+
+// What is typed is kept as it is typed: the form is drawn again when a day or a
+// part changes.
+$('show-form').oninput = (x) => {
+  const f = x.currentTarget;
+  Object.assign(showEdit, { name: f.title.value, at: f.at.value, on: f.on.checked });
+  showTouched();
+};
+$('show-pick').onchange = (x) => {
+  showDirty = false;
+  showEdit = structuredClone(config.show.shows.find((s) => s.id === x.target.value));
+  showForm();
+};
+$('show-add').onclick = () => { showEdit.parts.push({ kind: 'chat', minutes: 15 }); showTouched(); showForm(); };
+$('show-form').onsubmit = async (x) => {
+  x.preventDefault();
+  const was = showEdit.id;
+  const r = await post('/show', { act: 'keep', show: showEdit });
+  if (r.t === 'error') return toast(r.why, 5000);
+  // Renamed is the same show under a new name.
+  if (was && r.got.id !== was) await post('/show', { act: 'remove', name: was });
+  showDirty = false;
+  showEdit = r.got;
+  toast('saved');
+};
+async function showGo(rehearse) {
+  if (showDirty) return toast('Save your changes first.');
+  toast('checking everything first…', 0);
+  const r = await post('/show', { act: 'start', name: showEdit.id, rehearse });
+  toast(r.t === 'error' ? `It didn't start: ${r.why}` : rehearse ? 'rehearsing: OBS is recording' : 'the show is on', 8000);
+}
+$('show-start').onclick = () => showGo(false);
+$('show-try').onclick = () => showGo(true);
+$('show-end').onclick = async () => { const r = await post('/show', { act: 'end' }); toast(r.t === 'error' ? r.why : 'ending the show and the stream'); };
+$('show-skip').onclick = async () => { const r = await post('/show', { act: 'skip' }); toast(r.t === 'error' ? r.why : `${r.got} is off for today`); };
+$('show-obs').onsubmit = async (x) => {
+  x.preventDefault();
+  const r = await post('/show', { act: 'obs', password: x.target.password.value });
+  x.target.password.value = '';
+  $('show-obs-note').textContent = r.t === 'error' ? r.why : `Connected. OBS has these scenes: ${r.got.join(', ')}.`;
+};
 
 const SOURCES = { twitch: 'Twitch', youtube: 'YouTube', kick: 'Kick' };
 
@@ -852,6 +1129,10 @@ const safeName = (n) => {
 };
 
 $('files').onchange = (e) => upload(e.target.files);
+$('anime').onchange = async (e) => {
+  const r = await post('/config', { look: e.target.checked ? 'anime' : 'plain' });
+  if (r.t === 'error') toast(r.why);
+};
 const drop = $('drop');
 drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');

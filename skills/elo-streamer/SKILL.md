@@ -154,6 +154,11 @@ elo stage                          # opens the desk: try it by hand, copy the OB
 claude mcp add stage -- elo stage mcp     # or in Hermes: command elo, args [stage, mcp]
 ```
 
+A rigged `.glb` is drawn as anime: flat shading and an ink line. `elo stage set
+look=plain` shows it as its file lights it. A VRM keeps its own look. One with
+ARKit face shapes (`jawOpen`, `eyeBlinkLeft`, …) talks, blinks and shows every
+face with them. A person can be the avatar too: *be the avatar* on the desk.
+
 The agent gets one tool, `stage`:
 
 | `what=` | does |
@@ -174,6 +179,21 @@ hear, `elo stage voice elevenlabs` (your API key once, then a voice from your
 list; the key stays on your machine) or any local command
 (`elo stage voice -- <command>`). A script drives the same stage with
 `elo stage say "…"`.
+
+**Before it streams to anyone:** `elo stage guard claude` (or *Safety* on the
+desk) puts a second AI between it and the stream. It reads each viewer's message
+before your agent does, and each line before anyone hears it; if it can't answer,
+nothing is said. It needs an Anthropic API key. `elo stage quiet on` stops the
+agent at once, and `elo stage phone telegram` puts that button on your phone.
+An agent told a line was stopped says something else, not the same thing in other
+words; told it is on quiet, it listens and waits.
+
+**A show that runs itself:** `elo stage show agent -- <your agent's command>
+{prompt}`, then `elo stage show obs`, then set a time, days and parts under *Show*
+on the desk. The stage starts the stream in OBS, runs your agent for each part,
+shows *be right back* if it stalls, and ends the stream. `elo stage show rehearse`
+does all of it to a recording. An agent in a show doesn't set the layout or say
+goodbye until `listen` says the part is nearly over.
 
 Talking to it: *talk to her* on the desk opens your microphone, and what you
 say reaches the agent through `listen` as your words, not a viewer's. It is

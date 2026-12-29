@@ -21,6 +21,21 @@ mod stage_voice;
 #[path = "../src/stage_sources.rs"]
 mod stage_sources;
 #[allow(dead_code)]
+#[path = "../src/stage_tracking.rs"]
+mod stage_tracking;
+#[allow(dead_code)]
+#[path = "../src/stage_guard.rs"]
+mod stage_guard;
+#[allow(dead_code)]
+#[path = "../src/stage_phone.rs"]
+mod stage_phone;
+#[allow(dead_code)]
+#[path = "../src/stage_obs.rs"]
+mod stage_obs;
+#[allow(dead_code)]
+#[path = "../src/stage_show.rs"]
+mod stage_show;
+#[allow(dead_code)]
 #[path = "../src/stage_live.rs"]
 mod stage_live;
 #[allow(dead_code)]
@@ -39,7 +54,7 @@ use std::time::Duration;
 /// with the names `stage/vendor/entry.js` takes (the glTF avatar's added).
 /// Moving it is a decision: rebuild with the script and change this in the
 /// same commit, so the diff shows what was taken in.
-const VENDOR_SHA256: &str = "f14005ac1457d1486bf66ebc0fce898c1890ad2f73e42c44f6ad3886ef789b40";
+const VENDOR_SHA256: &str = "bb63f500c126fae900823c64ebdd86b710ef1d6cf63fbaade24a7d67ad18072a";
 
 fn sha256(b: &[u8]) -> String {
     use sha2::Digest;
@@ -59,7 +74,7 @@ fn a_driver_can_ask_for_these_and_nothing_else() {
     assert_eq!(
         stage::OPS,
         ["hello", "say", "expression", "look", "layout", "card", "clear", "spoken", "ready",
-         "chat", "chat_read", "chat_mod", "hush", "event", "feed_read", "move"]
+         "chat", "chat_read", "chat_mod", "hush", "event", "feed_read", "move", "you"]
     );
 }
 
@@ -209,6 +224,38 @@ fn a_rigged_glb_comes_with_a_face_to_draw() {
     assert_eq!(m["bones"]["head"], "spine.005");
     assert!(state.path().join("stage/models/her.glb").is_file());
 
+    // What was saved goes back through the same door to a running stage.
+    let models = state.path().join("stage/models");
+    let mut live = json!({});
+    assert_eq!(stage::set_config(&mut live, &json!({"model": m.clone()}), &models)["t"], "ack");
+    assert_eq!(live["model"]["face"], m["face"]);
+    let bare = stage::glb_face(&json!({"eyes": [spot(0.0)]})).unwrap();
+    assert_eq!(stage::glb_face(&bare).unwrap(), bare);
+    let blank = stage::glb_face(&json!({})).unwrap();
+    assert_eq!(stage::glb_face(&blank).unwrap(), blank);
+
+    // It is drawn as anime unless the pack says plain, and the switch turns.
+    assert_eq!(m["look"], "anime");
+    let mut looks = pack.clone();
+    looks["look"] = json!("plain");
+    looks["glow"] = json!("#5fe3b0");
+    looks["outline"] = json!(0);
+    std::fs::write(src.path().join("stage-pack.json"), looks.to_string()).unwrap();
+    let m = stage::import(state.path(), &[src.path().to_path_buf()]).unwrap();
+    assert_eq!((&m["look"], &m["glow"], &m["outline"]), (&json!("plain"), &json!("#5fe3b0"), &json!(0.0)));
+    let mut cfg = stage::load_config(state.path());
+    assert_eq!(stage::set_config(&mut cfg, &json!({"look": "anime"}), state.path())["t"], "ack");
+    assert_eq!(cfg["model"]["look"], "anime");
+    assert_eq!(stage::set_config(&mut cfg, &json!({"look": "oil"}), state.path())["t"], "error");
+    cfg["model"] = json!({"kind": "vrm", "file": "x.vrm"});
+    assert!(stage::set_config(&mut cfg, &json!({"look": "plain"}), state.path())["why"].as_str().unwrap().contains("VRM"));
+    for (k, v) in [("look", json!("oil")), ("glow", json!("green")), ("outline", json!(40))] {
+        let mut bad = pack.clone();
+        bad[k] = v;
+        std::fs::write(src.path().join("stage-pack.json"), bad.to_string()).unwrap();
+        assert!(stage::import(state.path(), &[src.path().to_path_buf()]).unwrap_err().contains(k));
+    }
+
     // What a pack's face may say is checked, not trusted.
     let bad = |face: Value| stage::glb_face(&face).unwrap_err();
     assert!(bad(json!({"skin": "white"})).contains("colour"));
@@ -221,7 +268,7 @@ fn a_rigged_glb_comes_with_a_face_to_draw() {
     // One bare .glb imports as a rigged model; the page finds out if it is a VRM.
     let one = src.path().join("plain.glb");
     std::fs::write(&one, b"glTF").unwrap();
-    assert_eq!(stage::import(state.path(), &[one]).unwrap(), json!({"kind": "glb", "file": "plain.glb"}));
+    assert_eq!(stage::import(state.path(), &[one]).unwrap(), json!({"kind": "glb", "file": "plain.glb", "look": "anime"}));
 }
 
 #[test]
@@ -1134,4 +1181,792 @@ fn a_mouth_is_read_from_the_letters() {
     let stop = cues.iter().find(|c| c[2] == "" && c[1].as_f64().unwrap() - c[0].as_f64().unwrap() > 0.3);
     assert!(stop.is_some(), "the full stop is a pause: {t}");
     assert!((t["length"].as_f64().unwrap() - (4.0 * 0.066 + 0.4 + 0.06)).abs() < 0.01, "{t}");
+}
+
+// ── you as the avatar ────────────────────────────────────────────────────────
+
+/// A client on the hub's socket, read until `want` says yes.
+fn socket(port: u16, key: &str, role: &str) -> tungstenite::WebSocket<TcpStream> {
+    let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let url = format!("ws://127.0.0.1:{port}/ws?k={key}&role={role}&name={role}");
+    tungstenite::client(url, s).unwrap().0
+}
+
+fn told(ws: &mut tungstenite::WebSocket<TcpStream>, want: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..40 {
+        if let Ok(tungstenite::Message::Text(t)) = ws.read() {
+            let v: Value = serde_json::from_str(t.as_str()).unwrap();
+            if want(&v) {
+                return v;
+            }
+        }
+    }
+    panic!("never told");
+}
+
+#[test]
+fn a_person_on_the_desk_moves_the_body_and_an_agent_cannot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (hub, port) = stage::spawn(tmp.path(), 0).unwrap();
+    let key = stage::token(tmp.path()).unwrap();
+    let mut view = socket(port, &key, "view");
+    let mut desk = socket(port, &key, "desk");
+    let mut agent = socket(port, &key, "drive");
+    let say = |ws: &mut tungstenite::WebSocket<TcpStream>, v: Value| ws.send(tungstenite::Message::text(v.to_string())).unwrap();
+    let frame = json!({"op": "you", "talk": true, "mouth": ["aa", 0.6], "head": [0.1, 9.0, 0.0, 0.0, 0.0, 0.0],
+                       "gaze": [0.2, -3.0], "face": {"jawOpen": 0.5, "eyeBlinkLeft": 2.0}});
+
+    // The pill that says "AI agent" comes off for a person, so an agent, or a
+    // program on /op, can't be one.
+    say(&mut agent, frame.clone());
+    assert!(told(&mut agent, |v| v["t"] == "error")["why"].as_str().unwrap().contains("only the desk"));
+    assert_eq!(stage::apply(&hub, &frame, None)["t"], "error");
+
+    say(&mut desk, frame.clone());
+    assert_eq!(told(&mut view, |v| v["t"] == "you")["on"], true);
+    let f = told(&mut view, |v| v["t"] == "you" && v.get("talk").is_some());
+    assert_eq!((&f["mouth"], &f["head"][1], &f["gaze"][1], &f["face"]["eyeBlinkLeft"]),
+               (&json!(["aa", 0.6]), &json!(1.2), &json!(-1.0), &json!(1.0)), "kept inside what a body can do");
+    assert_eq!(stage::apply(&hub, &json!({"op": "hello"}), None)["live"]["you"], true, "a page that opens later knows");
+
+    // One person at a time; and when their desk closes the body is its own.
+    let mut second = socket(port, &key, "desk");
+    say(&mut second, frame);
+    assert!(told(&mut second, |v| v["t"] == "error")["why"].as_str().unwrap().contains("another desk"));
+    drop(desk);
+    assert_eq!(told(&mut view, |v| v["t"] == "you" && v["on"] == false)["on"], false);
+    assert_eq!(stage::apply(&hub, &json!({"op": "hello"}), None)["live"]["you"], false);
+
+    for bad in [json!({"mouth": ["zz", 1]}), json!({"mouth": ["aa", "wide"]}), json!({"head": [0, 0, 0]}),
+                json!({"gaze": [0]}), json!({"face": {"wings": 1}}), json!({"face": [1]})] {
+        assert!(stage_tracking::frame(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_face_tracker_is_the_pinned_one_and_talks_to_no_one() {
+    struct Fake(std::cell::RefCell<Vec<String>>, bool);
+    impl elo_depot::Fetcher for Fake {
+        fn fetch(&self, url: &str, dest: &std::path::Path) -> elo_depot::Result<()> {
+            self.0.borrow_mut().push(url.into());
+            if self.1 {
+                std::fs::write(dest, b"something else").unwrap();
+            }
+            Ok(())
+        }
+    }
+    // A file that isn't the pinned one is refused and not left lying about.
+    let tmp = tempfile::tempdir().unwrap();
+    let swapped = Fake(Default::default(), true);
+    assert!(stage_tracking::ensure_tracker(tmp.path(), &swapped).unwrap_err().contains("wasn't kept"));
+    assert_eq!(std::fs::read_dir(stage_tracking::tracker_dir(tmp.path())).unwrap().count(), 0);
+    assert!(stage_tracking::tracker_file(tmp.path(), "vision_bundle.mjs").is_none());
+    assert!(stage_tracking::tracker_file(tmp.path(), "../token").is_none());
+    for f in &stage_tracking::TRACKER {
+        assert!(f.url.starts_with("https://") && f.sha256.len() == 64 && !f.url.contains("latest"), "{}", f.url);
+    }
+
+    // Its code reports usage to Google when it can. The page it runs in may
+    // reach this hub and nothing else.
+    let (_hub, port) = stage::spawn(tmp.path(), 0).unwrap();
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let head = String::from_utf8_lossy(&raw).split("\r\n\r\n").next().unwrap().to_string();
+    let csp = head.lines().find(|l| l.starts_with("Content-Security-Policy")).unwrap();
+    let connect = csp.split(';').find(|d| d.trim().starts_with("connect-src")).unwrap();
+    assert_eq!(connect.trim(), format!("connect-src 'self' blob: ws://127.0.0.1:{port} ws://localhost:{port}"));
+    assert!(!csp.contains("https:") && !csp.contains('*') && !csp.contains(" 'unsafe-eval'"), "{csp}");
+}
+
+#[test]
+fn triple_t_has_a_face_that_moves() {
+    let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../avatars/triple-t");
+    let state = tempfile::tempdir().unwrap();
+    let m = stage::import(state.path(), std::slice::from_ref(&pack)).unwrap();
+    let glb = state.path().join("stage/models/triple-t.glb");
+    assert!(stage_tracking::has_shapes(&glb));
+    assert!(m["clips"]["idle"].is_string() && m["look"] == "plain");
+
+    // Every shape a frame can name that he is meant to have, he has.
+    let b = std::fs::read(&glb).unwrap();
+    let n = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
+    let j: Value = serde_json::from_slice(&b[20..20 + n]).unwrap();
+    let has: Vec<&str> = j["meshes"].as_array().unwrap().iter()
+        .flat_map(|m| m["extras"]["targetNames"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
+    for s in stage_tracking::SHAPES {
+        // He smiles at rest, and pouts for both kinds of round mouth.
+        let not_his = s.starts_with("mouthSmile") || s == "mouthFunnel";
+        assert_eq!(has.contains(&s), !not_his, "{s}");
+    }
+    // Tarshish's is painted on: hers is drawn over it.
+    let hers = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../agents/tarshish/stage-3d/tarshish-3d.glb");
+    assert!(!stage_tracking::has_shapes(&hers));
+}
+
+// ── the safety check ─────────────────────────────────────────────────────────
+
+/// These set the environment variables the outside services are found by, so
+/// they take turns.
+static OUTSIDE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn until(what: &str, mut yes: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if yes() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("never: {what}");
+}
+
+/// A stand-in for the model, over HTTP: `answer(system, asked)` is what it says.
+fn fake_claude(answer: impl Fn(&str, &Value) -> Value + Send + 'static) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { continue };
+            let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
+            let (head, body) = loop {
+                let n = c.read(&mut chunk).unwrap_or(0);
+                if n == 0 { break (String::new(), Vec::new()); }
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&buf[..at]).to_string();
+                let len: usize = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:")
+                    .map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                let mut body = buf[at + 4..].to_vec();
+                while body.len() < len { let n = c.read(&mut chunk).unwrap_or(0); if n == 0 { break; } body.extend_from_slice(&chunk[..n]); }
+                break (head, body);
+            };
+            let Some(req) = stage::parse_head(&(head + "\r\n")) else { continue };
+            let q: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let (code, out) = if req.header("x-api-key") != Some(KEY) || req.header("anthropic-version").is_none() {
+                ("401 Unauthorized", json!({"type": "error", "error": {"type": "authentication_error"}}))
+            } else {
+                let asked: Value = serde_json::from_str(q["messages"][0]["content"].as_str().unwrap_or("")).unwrap_or_default();
+                ("200 OK", answer(q["system"].as_str().unwrap_or(""), &asked))
+            };
+            seen2.lock().unwrap().push(q);
+            let out = out.to_string();
+            let _ = c.write_all(format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).as_bytes());
+        }
+    });
+    (port, seen)
+}
+const KEY: &str = "sk-ant-a-made-up-key-for-tests";
+
+/// What the API sends back around the model's words. Thinking comes first.
+fn reply(doc: Value) -> Value {
+    json!({"type": "message", "stop_reason": "end_turn", "content": [
+        {"type": "thinking", "thinking": "", "signature": "x"}, {"type": "text", "text": doc.to_string()}]})
+}
+
+fn verdict(id: &Value, v: &str, reason: &str) -> Value {
+    json!({"id": id, "verdict": v, "reason": reason})
+}
+
+#[test]
+fn nothing_is_heard_or_read_before_it_is_checked() {
+    let _turn = OUTSIDE.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    // It judges by a word in the text, so the test decides what is what.
+    let (claude, seen) = fake_claude(|system, asked| {
+        let of = |text: &str, id: &Value| if text.contains("BAD") { verdict(id, "block", "hate") }
+            else if text.contains("HELP") { verdict(id, "person", "self_harm") } else { verdict(id, "pass", "none") };
+        if system.contains("before she reads it") {
+            reply(json!({"verdicts": asked.as_array().unwrap().iter()
+                .map(|m| of(m["text"].as_str().unwrap(), &m["id"])).collect::<Vec<_>>()}))
+        } else {
+            // The line is judged with what it answers.
+            reply(json!({"verdicts": [of(&format!("{}{}", asked["line"], asked["answering"]["text"]), &asked["id"])]}))
+        }
+    });
+    std::env::set_var("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{claude}"));
+    assert!(stage_guard::set(tmp.path(), "claude", Some("sk-ant-the-wrong-key-entirely")).unwrap_err().contains("refused the key"));
+    assert!(stage_guard::key(tmp.path()).is_none(), "a key that doesn't work isn't kept");
+    stage_guard::set(tmp.path(), "claude", Some(KEY)).unwrap();
+
+    let (hub, port) = stage::spawn(tmp.path(), 0).unwrap();
+    let key = stage::token(tmp.path()).unwrap();
+    let (mut view, mut desk, mut agent) = (socket(port, &key, "view"), socket(port, &key, "desk"), socket(port, &key, "drive"));
+    let chat = |from: &str, text: &str| stage::apply(&hub, &json!({"op": "chat", "from": from, "text": text, "platform": "twitch"}), None);
+    let read = || stage::apply(&hub, &json!({"op": "chat_read"}), None);
+    let say = |v: Value| stage::apply(&hub, &v, None);
+
+    // A viewer's words: passed on, dropped unkept, or held for a person.
+    assert_eq!(chat("sam", "nice shot")["state"], "checking");
+    let m = told(&mut agent, |v| v["t"] == "chat");
+    assert_eq!((&m["msg"]["text"], &m["msg"]["state"]), (&json!("nice shot"), &json!("new")));
+    let sam = m["msg"]["id"].clone();
+    chat("eve", "BAD words");
+    let d = told(&mut desk, |v| v["t"] == "chat_dropped");
+    assert_eq!(d["why"], "safety check: hate");
+    assert!(!d.to_string().contains("words"), "what is stopped isn't shown even on the desk");
+    chat("kim", "HELP me");
+    let held = told(&mut desk, |v| v["t"] == "chat" && v["msg"]["state"] == "held");
+    assert_eq!(held["msg"]["flag"], "person");
+    let got = read();
+    assert_eq!(got["msgs"].as_array().unwrap().len(), 1, "the agent has the one that passed: {got}");
+    let theirs = stage::apply(&hub, &json!({"op": "hello"}), None);
+    assert!(!theirs.to_string().contains("HELP me"), "a message held for the owner isn't in the agent's state");
+
+    // The agent's words: heard, or stopped with nobody hearing.
+    let ok = say(json!({"op": "say", "text": "gg sam", "reply_to": sam}));
+    assert_eq!(ok["t"], "ack", "{ok}");
+    assert_eq!(told(&mut view, |v| v["t"] == "say")["text"], "gg sam");
+    let no = say(json!({"op": "say", "text": "a BAD line"}));
+    assert!(no["why"].as_str().unwrap().contains("stopped that line (hate)"), "{no}");
+    let no = say(json!({"op": "card", "title": "BAD", "body": "card"}));
+    assert!(no["why"].as_str().unwrap().contains("stopped that card"), "{no}");
+    say(json!({"op": "say", "text": "after"}));
+    let next = told(&mut view, |v| v["t"] == "say" || v["t"] == "card");
+    assert_eq!(next["text"], "after", "neither stopped one reached the screen");
+    let log = told(&mut desk, |v| v["t"] == "guard" && v["guard"]["stopped"].as_array().is_some_and(|a| a.len() == 2));
+    assert_eq!(log["guard"]["stopped"][0]["text"], "a BAD line", "the owner sees what was stopped");
+    assert!(!stage::apply(&hub, &json!({"op": "hello"}), None).to_string().contains("a BAD line"));
+
+    // It was asked the right thing: the line, whom it answers, what came before.
+    let asked: Vec<Value> = seen.lock().unwrap().iter()
+        .filter_map(|q| serde_json::from_str(q["messages"][0]["content"].as_str()?).ok()).collect();
+    let after = asked.iter().find(|a| a["line"] == "after").unwrap();
+    assert_eq!(after["said_before"], json!(["gg sam"]), "a stopped line was never said");
+    assert_eq!(asked.iter().find(|a| a["line"] == "gg sam").unwrap()["answering"]["text"], "nice shot");
+    let q = seen.lock().unwrap()[0].clone();
+    assert_eq!((&q["model"], &q["output_config"]["format"]["type"]), (&json!("claude-haiku-5-5"), &json!("json_schema")));
+
+    // What the owner types is the owner's: no check, no wait.
+    let before = seen.lock().unwrap().len();
+    desk.send(tungstenite::Message::text(json!({"op": "say", "text": "BAD but mine"}).to_string())).unwrap();
+    assert_eq!(told(&mut view, |v| v["t"] == "say")["text"], "BAD but mine");
+    assert_eq!(seen.lock().unwrap().len(), before);
+    std::env::remove_var("ANTHROPIC_BASE_URL");
+}
+
+#[test]
+fn a_safety_check_that_cannot_answer_lets_nothing_through() {
+    let _turn = OUTSIDE.lock().unwrap_or_else(|p| p.into_inner());
+    // Every way of not answering: none is a pass.
+    let ids = [1, 2];
+    for (what, doc) in [
+        ("one missing", json!({"verdicts": [verdict(&json!(1), "pass", "none")]})),
+        ("one twice", json!({"verdicts": [verdict(&json!(1), "pass", "none"), verdict(&json!(1), "pass", "none")]})),
+        ("a stranger's", json!({"verdicts": [verdict(&json!(1), "pass", "none"), verdict(&json!(9), "pass", "none")]})),
+        ("no such verdict", json!({"verdicts": [verdict(&json!(1), "pass", "none"), verdict(&json!(2), "fine", "none")]})),
+        ("nothing", json!({})),
+    ] {
+        assert!(stage_guard::verdicts(stage_guard::Side::Viewers, &ids, &doc).is_err(), "{what}");
+    }
+    let two_minds = json!({"verdicts": [verdict(&json!(1), "pass", "hate"), verdict(&json!(2), "pass", "none")]});
+    assert_eq!(stage_guard::verdicts(stage_guard::Side::Viewers, &ids, &two_minds).unwrap(),
+               [stage_guard::Ruling::Block("hate".into()), stage_guard::Ruling::Pass]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let how = std::sync::Arc::new(std::sync::Mutex::new("ok"));
+    let how2 = std::sync::Arc::clone(&how);
+    let (claude, _) = fake_claude(move |_, asked| {
+        let all = |v: &str| json!({"verdicts": asked.as_array().map(|a| a.iter().map(|m| verdict(&m["id"], v, "none")).collect())
+            .unwrap_or_else(|| vec![verdict(&asked["id"], v, "none")])});
+        let how = *how2.lock().unwrap();
+        match how {
+            "cut" => json!({"stop_reason": "max_tokens", "content": [{"type": "text", "text": all("pass").to_string()}]}),
+            "refuses" => json!({"stop_reason": "refusal", "content": []}),
+            "slow" => { std::thread::sleep(Duration::from_secs(5)); reply(all("pass")) }
+            _ => reply(all("pass")),
+        }
+    });
+    std::env::set_var("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{claude}"));
+    stage_guard::set(tmp.path(), "claude", Some(KEY)).unwrap();
+    let (hub, port) = stage::spawn(tmp.path(), 0).unwrap();
+    let key = stage::token(tmp.path()).unwrap();
+    let (mut view, mut desk) = (socket(port, &key, "view"), socket(port, &key, "desk"));
+    let say = |t: &str| stage::apply(&hub, &json!({"op": "say", "text": t}), None);
+
+    *how.lock().unwrap() = "cut";
+    assert!(say("one")["why"].as_str().unwrap().contains("isn't answering"));
+    assert!(told(&mut desk, |v| v["t"] == "guard")["guard"]["down"].is_string(), "the owner is told");
+    stage::apply(&hub, &json!({"op": "chat", "from": "sam", "text": "hi"}), None);
+    let m = told(&mut desk, |v| v["t"] == "chat");
+    assert_eq!((&m["msg"]["state"], &m["msg"]["flag"]), (&json!("held"), &json!("unchecked")), "it waits for the owner");
+    assert_eq!(stage::apply(&hub, &json!({"op": "chat_read"}), None)["msgs"], json!([]));
+
+    // A late yes is not a yes, and the agent's tool hears back inside its five seconds.
+    *how.lock().unwrap() = "slow";
+    let started = std::time::Instant::now();
+    assert!(say("two")["why"].as_str().unwrap().contains("isn't answering"));
+    assert!(started.elapsed() < Duration::from_millis(4900), "{:?}", started.elapsed());
+
+    // Its own refusal to read something is a no.
+    *how.lock().unwrap() = "refuses";
+    assert!(say("three")["why"].as_str().unwrap().contains("stopped that line"));
+
+    // Back, by itself: and only what passed was ever heard.
+    *how.lock().unwrap() = "ok";
+    assert_eq!(say("four")["t"], "ack");
+    assert_eq!(told(&mut view, |v| v["t"] == "say")["text"], "four");
+    assert!(told(&mut desk, |v| v["t"] == "guard" && v["guard"]["down"].is_null()).is_object());
+
+    // The agent and the pages can't change who checks.
+    let (_, body) = post(port, &format!("/config?k={key}"), None, &json!({"guard": {"cmd": ["true"]}}));
+    assert!(body.contains("isn't a stage setting"), "{body}");
+    assert_eq!(stage::apply(&hub, &json!({"op": "guard", "engine": "none"}), None)["t"], "error");
+    // And a setting saved from the desk doesn't lose it.
+    post(port, &format!("/config?k={key}"), None, &json!({"name": "T"}));
+    assert_eq!(stage_guard::engine(&stage::load_config(tmp.path())), stage_guard::Engine::Claude { model: "claude-haiku-5-5".into() });
+    std::env::remove_var("ANTHROPIC_BASE_URL");
+}
+
+#[test]
+fn a_message_taken_down_while_it_is_being_checked_never_arrives() {
+    let _turn = OUTSIDE.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let (claude, seen) = fake_claude(|_, asked| {
+        std::thread::sleep(Duration::from_millis(400));
+        reply(json!({"verdicts": asked.as_array().unwrap().iter().map(|m| verdict(&m["id"], "pass", "none")).collect::<Vec<_>>()}))
+    });
+    std::env::set_var("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{claude}"));
+    stage_guard::set(tmp.path(), "claude", Some(KEY)).unwrap();
+    let hub = std::sync::Arc::new(std::sync::Mutex::new(stage::Hub::new(tmp.path(), "k".repeat(32), 1)));
+    let n = seen.lock().unwrap().len();
+    stage::chat_in(&hub, "twitch", "sam", "sam", "", "first", Some("a"));
+    until("the first is being read", || seen.lock().unwrap().len() > n);
+    // One is with the model, one is queued behind it, one is fine.
+    stage::chat_in(&hub, "twitch", "eve", "eve", "", "second", Some("b"));
+    stage::chat_in(&hub, "twitch", "kim", "kim", "", "third", Some("c"));
+    stage::chat_forget(&hub, Some("a"), None);
+    stage::chat_forget(&hub, None, Some("eve"));
+    let mut got = Value::Null;
+    until("the third arrives", || {
+        got = stage::apply(&hub, &json!({"op": "chat_read"}), None);
+        !got["msgs"].as_array().unwrap().is_empty()
+    });
+    assert_eq!(got["msgs"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect::<Vec<_>>(), ["third"]);
+    std::env::remove_var("ANTHROPIC_BASE_URL");
+}
+
+// ── the owner's stop ─────────────────────────────────────────────────────────
+
+#[test]
+fn quiet_stops_the_agent_and_only_its_owner_lifts_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (hub, port) = stage::spawn(tmp.path(), 0).unwrap();
+    let key = stage::token(tmp.path()).unwrap();
+    let (mut view, mut desk) = (socket(port, &key, "view"), socket(port, &key, "desk"));
+    stage::apply(&hub, &json!({"op": "layout", "name": "center"}), None);
+    told(&mut view, |v| v["t"] == "layout");
+
+    let (_, body) = post(port, &format!("/quiet?k={key}"), None, &json!({"on": true}));
+    assert!(body.contains("ack"), "{body}");
+    assert_eq!(told(&mut view, |v| v["t"] == "hush")["t"], "hush", "the line being said stops");
+    assert_eq!(told(&mut view, |v| v["t"] == "layout")["name"], "brb");
+    for op in [json!({"op": "say", "text": "still here"}), json!({"op": "card", "title": "x"}),
+               json!({"op": "layout", "name": "center"}), json!({"op": "move", "name": "wave"}), json!({"op": "quiet", "on": false})] {
+        assert_eq!(stage::apply(&hub, &op, None)["t"], "error", "{op}");
+    }
+    let mcp = stage_mcp::Server::new(tmp.path(), port, "Tarshish");
+    let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "stage", "arguments": {"what": "listen", "listen": 0}}});
+    assert!(mcp.handle_line_for_test(&line.to_string()).unwrap().contains("You are on quiet"));
+    // The owner can still say something themselves.
+    desk.send(tungstenite::Message::text(json!({"op": "say", "text": "back in five"}).to_string())).unwrap();
+    assert_eq!(told(&mut view, |v| v["t"] == "say")["text"], "back in five");
+
+    // A stage that falls over and comes back is still quiet.
+    let again = std::sync::Arc::new(std::sync::Mutex::new(stage::Hub::new(tmp.path(), "k".repeat(32), 1)));
+    assert_eq!(stage::apply(&again, &json!({"op": "say", "text": "hello?"}), None)["quiet"], true);
+    assert_eq!(stage::apply(&again, &json!({"op": "hello"}), None)["live"]["layout"], "brb");
+
+    post(port, &format!("/quiet?k={key}"), None, &json!({"on": false}));
+    assert_eq!(told(&mut view, |v| v["t"] == "layout")["name"], "center", "back where it was");
+    assert_eq!(stage::apply(&hub, &json!({"op": "say", "text": "hi"}), None)["t"], "ack");
+}
+
+#[test]
+fn a_phone_is_the_owners_only_after_the_code() {
+    let _turn = OUTSIDE.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    std::env::set_var("TELEGRAM_API_BASE", format!("http://127.0.0.1:{}", fake_server(|req| {
+        if req.path.ends_with("/getMe") {
+            (200, json!({"ok": true, "result": {"username": "my_stage_bot"}}).to_string())
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            (200, json!({"ok": true, "result": []}).to_string())
+        }
+    })));
+    let hub = std::sync::Arc::new(std::sync::Mutex::new(stage::Hub::new(tmp.path(), "k".repeat(32), 1)));
+    assert_eq!(stage_phone::pair(&hub, "../../etc/passwd")["t"], "error");
+    let r = stage_phone::pair(&hub, &format!("123456789:{}", "A".repeat(35)));
+    let code = r["code"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let now = stage::now_secs();
+    let from = |id: i64, kind: &str, text: &str, at: u64| {
+        stage_phone::press(&hub, tmp.path(), &json!({"chat": {"id": id, "type": kind}, "from": {"id": id}, "text": text, "date": at}))
+    };
+    let quiet = || stage::apply(&hub, &json!({"op": "hello"}), None)["live"]["quiet"].is_string();
+
+    // Strangers get silence, and so does the code from a group.
+    assert!(from(666, "private", "Stop", now).is_none() && !quiet());
+    assert!(from(666, "group", &code, now).is_none());
+    assert!(from(7, "private", &code, now).unwrap().1.contains("remote"));
+    assert!(from(666, "private", &code, now).is_none(), "one phone");
+
+    assert!(from(7, "private", "Stop", now).unwrap().1.contains("quiet") && quiet());
+    assert!(from(666, "private", "Go on", now).is_none() && quiet());
+    assert!(from(7, "private", "Go on", now - 3600).is_none() && quiet(), "an old press is not a press");
+    assert!(from(7, "private", "status", now).unwrap().1.contains("Safety check: off"));
+    from(7, "private", "Go on", now);
+    assert!(!quiet());
+    assert!(from(7, "private", "End the stream", now).unwrap().1.contains("end it in OBS") && quiet());
+
+    // Guessing runs out, and forgetting forgets.
+    stage_phone::pair(&hub, &format!("123456789:{}", "B".repeat(35)));
+    for _ in 0..9 {
+        assert!(from(666, "private", "not it", now).is_none());
+    }
+    assert!(hub.lock().unwrap().pairing().is_none());
+    stage_phone::off(&hub);
+    assert!(stage_phone::token(tmp.path()).is_none() && stage_phone::public(tmp.path())["paired"] == false);
+    std::env::remove_var("TELEGRAM_API_BASE");
+}
+
+// ── the show runner ──────────────────────────────────────────────────────────
+
+type Log = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// OBS's side of obs-websocket v5, as much of it as a show uses.
+struct FakeObs { port: u16, log: Log, streaming: std::sync::Arc<std::sync::atomic::AtomicBool> }
+
+const OBS_PASSWORD: &str = "a password OBS made";
+
+fn fake_obs(scenes: &'static [&'static str]) -> FakeObs {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tungstenite::Message;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let log: Log = Default::default();
+    let (streaming, recording) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicBool::new(false)));
+    let (log2, st2) = (std::sync::Arc::clone(&log), std::sync::Arc::clone(&streaming));
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let (log, st, rec) = (std::sync::Arc::clone(&log2), std::sync::Arc::clone(&st2), std::sync::Arc::clone(&recording));
+            std::thread::spawn(move || {
+                let Ok(mut ws) = tungstenite::accept(c.unwrap()) else { return };
+                let say = |ws: &mut tungstenite::WebSocket<TcpStream>, v: Value| ws.send(Message::text(v.to_string())).is_ok();
+                say(&mut ws, json!({"op": 0, "d": {"rpcVersion": 1, "authentication": {"salt": "pepper", "challenge": "who"}}}));
+                let hear = |ws: &mut tungstenite::WebSocket<TcpStream>| match ws.read() {
+                    Ok(Message::Text(t)) => serde_json::from_str::<Value>(t.as_str()).ok(),
+                    _ => None,
+                };
+                let Some(me) = hear(&mut ws) else { return };
+                if me["d"]["authentication"] != json!(stage_obs::auth(OBS_PASSWORD, "pepper", "who")) {
+                    let _ = ws.close(None);
+                    return;
+                }
+                say(&mut ws, json!({"op": 2, "d": {"negotiatedRpcVersion": 1}}));
+                while let Some(v) = hear(&mut ws) {
+                    let what = v["d"]["requestType"].as_str().unwrap_or("").to_string();
+                    let mut ok = true;
+                    let data = match what.as_str() {
+                        "GetSceneList" => json!({"scenes": scenes.iter().map(|s| json!({"sceneName": s})).collect::<Vec<_>>()}),
+                        "SetCurrentProgramScene" => {
+                            let s = v["d"]["requestData"]["sceneName"].as_str().unwrap_or("").to_string();
+                            ok = scenes.contains(&s.as_str());
+                            if ok { log.lock().unwrap().push(s); }
+                            json!({})
+                        }
+                        "GetStreamStatus" => json!({"outputActive": st.load(SeqCst)}),
+                        "GetRecordStatus" => json!({"outputActive": rec.load(SeqCst)}),
+                        other => {
+                            match other {
+                                "StartStream" => st.store(true, SeqCst),
+                                "StopStream" => st.store(false, SeqCst),
+                                "StartRecord" => rec.store(true, SeqCst),
+                                "StopRecord" => rec.store(false, SeqCst),
+                                _ => ok = false,
+                            }
+                            log.lock().unwrap().push(other.to_string());
+                            json!({})
+                        }
+                    };
+                    say(&mut ws, json!({"op": 7, "d": {"requestType": what, "requestId": v["d"]["requestId"],
+                        "requestStatus": {"result": ok, "code": if ok { 100 } else { 600 }}, "responseData": data}}));
+                }
+            });
+        }
+    });
+    FakeObs { port, log, streaming }
+}
+
+const SCENES: &[&str] = &["Starting soon", "Just chatting", "Watch an agent", "Be right back", "Ending"];
+
+/// A stage ready for a show whose agent is this shell script. In it, `say` says
+/// a line through the real `elo`, and `$1` is the prompt.
+struct Set { tmp: tempfile::TempDir, hub: stage::Shared, port: u16, obs: FakeObs, _view: tungstenite::WebSocket<TcpStream> }
+
+const FAST: stage_show::Pace = stage_show::Pace { minute: Duration::from_millis(400), watched: false };
+
+fn set(script: &str, show: Value) -> Set {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let obs = fake_obs(SCENES);
+    std::fs::create_dir_all(state.join("stage")).unwrap();
+    let exec = |name: &str, body: String| {
+        let p = state.join(name);
+        std::fs::write(&p, body).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let guard = exec("guard.sh", "#!/bin/sh\ncat >/dev/null\necho '{\"verdicts\":[{\"id\":1,\"verdict\":\"pass\",\"reason\":\"none\"}]}'\n".into());
+    stage::save_config(state, &json!({"name": "Tarshish", "model": {"kind": "vrm", "file": "x.vrm"}, "guard": {"cmd": [guard]},
+                                      "show_obs_port": obs.port})).unwrap();
+    stage_obs::save_password(state, OBS_PASSWORD).unwrap();
+    let (hub, port) = stage::spawn(state, 0).unwrap();
+    let agent = exec("agent.sh", format!(
+        "#!/bin/sh\nexport ELO_STATE='{}'\ncd '{}'\nsay() {{ '{}' stage say --port {port} \"$1\" >/dev/null; }}\necho \"$1\" >> prompts\n{script}\n",
+        state.display(), state.display(), env!("CARGO_BIN_EXE_elo")));
+    stage_show::set_agent(state, &[agent, "{prompt}".into()]).unwrap();
+    stage_show::keep(state, &show).unwrap();
+    let key = stage::token(state).unwrap();
+    let view = socket(port, &key, "view");
+    Set { tmp, hub, port, obs, _view: view }
+}
+
+impl Set {
+    fn over(&self) -> String {
+        for _ in 0..1200 {
+            {
+                let h = self.hub.lock().unwrap();
+                if h.show().is_none() {
+                    drop(h);
+                    let snap = stage::apply(&self.hub, &json!({"op": "hello"}), None);
+                    return snap["live"]["last_show"].as_str().unwrap_or("").to_string();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("the show never ended: {:?}", self.obs.log.lock().unwrap());
+    }
+    fn log(&self) -> Vec<String> { self.obs.log.lock().unwrap().clone() }
+    fn prompts(&self) -> String { std::fs::read_to_string(self.tmp.path().join("prompts")).unwrap_or_default() }
+    fn part(&self) -> String { self.hub.lock().unwrap().show().map(|s| s.part).unwrap_or_default() }
+}
+
+fn evening(parts: Value) -> Value {
+    json!({"name": "Evening", "at": "20:00", "intro": 1, "outro": 1, "quiet_minutes": 3, "parts": parts})
+}
+
+const TALKS: &str = "while :; do say 'a line about the play'; sleep 0.1; done";
+
+#[cfg(unix)]
+#[test]
+fn a_show_starts_runs_its_parts_and_ends() {
+    let s = set(TALKS, evening(json!([{"kind": "chat", "minutes": 8}, {"kind": "gates", "minutes": 6}])));
+    stage_show::begin(&s.hub, "", false, FAST).unwrap();
+    assert!(stage_show::begin(&s.hub, "", false, FAST).unwrap_err().contains("already on"));
+    let last = s.over();
+    assert_eq!(s.log(), ["Starting soon", "StartStream", "Just chatting", "Watch an agent", "Ending", "StopStream"]);
+    assert!(last.starts_with("Evening is over."), "{last}");
+    assert!(!last.contains(" 0 lines"), "{last}");
+
+    // Each part got its own prompt, with its length, under the house rules.
+    let p = s.prompts();
+    assert_eq!(p.matches("a stream that runs by itself").count(), 2, "{p}");
+    assert!(p.contains("talking with viewers, for about 8 minutes") && p.contains("playing Gates out loud, for about 6 minutes"));
+    // It was told time was nearly up, by the show and as no one else.
+    let feed = stage::apply(&s.hub, &json!({"op": "feed_read"}), None);
+    let told: Vec<&Value> = feed["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "show").collect();
+    assert!(told.len() == 2 && told[0]["text"].as_str().unwrap().contains("Two minutes left"), "{feed}");
+    assert!(stage_mcp::listen_text(&feed, &json!({})).contains("From the show runner"));
+    // Nothing of it is left.
+    assert!(!stage_show::marker(s.tmp.path()).exists());
+    let n = s.prompts().len();
+    let said = s.hub.lock().unwrap().counted().0;
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!((s.prompts().len(), s.hub.lock().unwrap().counted().0), (n, said), "the agent is gone");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_that_goes_quiet_is_covered_and_started_again() {
+    // The first run says one line and hangs; the next one talks.
+    let s = set(&format!("if [ -e hung ]; then {TALKS}; fi\ntouch hung\nsay 'hello'\nsleep 60"),
+                evening(json!([{"kind": "chat", "minutes": 16}])));
+    stage_show::begin(&s.hub, "Evening", false, FAST).unwrap();
+    until("be right back", || s.log().iter().any(|x| x == "Be right back"));
+    assert_eq!(stage::apply(&s.hub, &json!({"op": "hello"}), None)["live"]["layout"], "brb");
+    let last = s.over();
+    assert_eq!(s.log(), ["Starting soon", "StartStream", "Just chatting", "Be right back", "Just chatting", "Ending", "StopStream"]);
+    assert!(last.starts_with("Evening is over."), "{last}");
+    let p = s.prompts();
+    assert_eq!(p.matches("picking this part up in the middle").count(), 1, "it knows it isn't the start: {p}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_that_will_not_talk_or_will_not_stay_ends_the_show() {
+    for (script, why) in [("sleep 60", "went quiet 3 times"), ("exit 1", "kept stopping"), ("say 'hi'; exit 0", "kept stopping")] {
+        let s = set(script, evening(json!([{"kind": "chat", "minutes": 60}])));
+        stage_show::begin(&s.hub, "", false, FAST).unwrap();
+        let last = s.over();
+        assert!(last.contains("I ended Evening early") && last.contains(why), "{script}: {last}");
+        assert_eq!(s.log().last().unwrap(), "StopStream", "{script}");
+        assert!(!s.obs.streaming.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_owner_can_hold_a_show_or_end_it_and_a_dropped_stream_comes_back() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let s = set(TALKS, evening(json!([{"kind": "chat", "minutes": 200}])));
+    stage_show::begin(&s.hub, "", false, FAST).unwrap();
+    until("it is talking", || s.hub.lock().unwrap().counted().0 > 1);
+
+    // Held for longer than a stall takes: the show waits, and doesn't restart it.
+    stage::set_quiet(&s.hub, true, "a test");
+    until("be right back", || s.log().last().is_some_and(|x| x == "Be right back"));
+    std::thread::sleep(Duration::from_millis(1800));
+    assert_eq!((s.part(), s.prompts().matches("runs by itself").count()), ("Just chatting".into(), 1));
+    stage::set_quiet(&s.hub, false, "a test");
+    until("back on its scene", || s.log().last().is_some_and(|x| x == "Just chatting"));
+
+    s.obs.streaming.store(false, SeqCst);
+    until("the stream is up again", || s.obs.streaming.load(SeqCst));
+
+    // Ended from the stop: off the air, and the next show isn't left on quiet.
+    let told = stage::off_air(&s.hub, "your phone");
+    assert!(told.contains("Ending Evening"), "{told}");
+    let last = s.over();
+    assert!(last.contains("you ended it"), "{last}");
+    assert!(!s.obs.streaming.load(SeqCst) && !s.hub.lock().unwrap().is_quiet());
+    let (_, body) = post(s.port, &format!("/show?k={}", stage::token(s.tmp.path()).unwrap()), None, &json!({"act": "end"}));
+    assert!(body.contains("no show is on"), "{body}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_show_that_is_not_ready_never_goes_live() {
+    let s = set(TALKS, evening(json!([{"kind": "chat", "minutes": 5}])));
+    let state = s.tmp.path();
+    let try_it = |rehearse| stage_show::begin(&s.hub, "", rehearse, FAST);
+    let cfg = stage::load_config(state);
+    let without = |k: &str| {
+        let mut c = cfg.clone();
+        c.as_object_mut().unwrap().remove(k);
+        stage::save_config(state, &c).unwrap();
+    };
+    without("guard");
+    assert!(try_it(false).unwrap_err().contains("safety check is off"));
+    without("model");
+    assert!(try_it(false).unwrap_err().contains("no model"));
+    let mut broken = cfg.clone();
+    broken["guard"]["cmd"] = json!(["false"]);
+    stage::save_config(state, &broken).unwrap();
+    assert!(try_it(false).unwrap_err().contains("isn't answering"));
+    stage::save_config(state, &cfg).unwrap();
+    stage::set_quiet(&s.hub, true, "a test");
+    assert!(try_it(false).unwrap_err().contains("on quiet"));
+    stage::set_quiet(&s.hub, false, "a test");
+    stage_obs::save_password(state, "not it").unwrap();
+    assert!(try_it(false).unwrap_err().contains("didn't take the password"));
+    stage_obs::save_password(state, OBS_PASSWORD).unwrap();
+    s.obs.streaming.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(try_it(false).unwrap_err().contains("streaming already"));
+    s.obs.streaming.store(false, std::sync::atomic::Ordering::SeqCst);
+    let agent = stage_show::load(state)["agent"].clone();
+    stage_show::set_agent(state, &[]).unwrap();
+    assert!(try_it(false).unwrap_err().contains("no agent is set"));
+    assert!(try_it(false).is_err() && s.hub.lock().unwrap().show().is_none(), "a refusal leaves no show behind");
+    assert_eq!(s.log(), Vec::<String>::new(), "and OBS was never touched");
+
+    // With all of it, a rehearsal records and sends nothing.
+    let argv: Vec<String> = serde_json::from_value(agent).unwrap();
+    stage_show::set_agent(state, &argv).unwrap();
+    assert!(stage_show::check(&s.hub, state, "").unwrap().contains("no voice is set"));
+    try_it(true).unwrap();
+    s.over();
+    let log = s.log();
+    assert!(log.contains(&"StartRecord".into()) && log.last().unwrap() == "StopRecord", "{log:?}");
+    assert!(!log.contains(&"StartStream".into()));
+
+    // The desk can't choose what runs.
+    let (_, body) = post(s.port, &format!("/show?k={}", stage::token(state).unwrap()), None, &json!({"act": "agent", "agent": ["rm"]}));
+    assert!(body.contains("error"), "{body}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stage_that_dies_mid_show_does_not_leave_the_stream_up() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let s = set("", evening(json!([{"kind": "chat", "minutes": 5}])));
+    let watch = |mark: bool| {
+        s.obs.streaming.store(true, SeqCst);
+        if mark { std::fs::write(stage_show::marker(s.tmp.path()), "1").unwrap(); }
+        let mut sleep = std::process::Command::new("sleep");
+        std::os::unix::process::CommandExt::process_group(sleep.arg("60"), 0);
+        let mut orphan = sleep.spawn().unwrap();
+        let mut w = std::process::Command::new(env!("CARGO_BIN_EXE_elo")).args(["stage", "show", "watch"])
+            .env("ELO_STATE", s.tmp.path()).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let mut pipe = w.stdin.take().unwrap();
+        writeln!(pipe, "{}", orphan.id()).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(s.obs.streaming.load(SeqCst), "it waits while the stage is there");
+        drop(pipe);
+        w.wait().unwrap();
+        let gone = orphan.try_wait().unwrap().is_some();
+        let _ = orphan.kill();
+        let _ = orphan.wait();
+        (s.obs.streaming.load(SeqCst), gone)
+    };
+    assert_eq!(watch(true), (false, true), "the stage died: the stream is ended and the agent stopped");
+    assert!(!stage_show::marker(s.tmp.path()).exists());
+    assert_eq!(watch(false), (true, false), "the show ended by itself: nothing here to do");
+
+    // And the agent's own tool doesn't put a new stage up in its place.
+    std::fs::write(stage_show::marker(s.tmp.path()), "1").unwrap();
+    let mcp = stage_mcp::Server::new(s.tmp.path(), 1, "Tarshish");
+    let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "stage", "arguments": {"what": "status"}}});
+    assert!(mcp.handle_line_for_test(&line.to_string()).unwrap().contains("\"isError\":true"));
+}
+
+#[test]
+fn a_show_is_due_on_its_days_at_its_time_once() {
+    use stage_show::{due, Due, Local};
+    let show = stage_show::checked(&json!({"name": "Friday night", "at": "20:00", "days": ["Friday", "sat"],
+                                           "parts": [{"kind": "chat"}]})).unwrap();
+    assert_eq!((&show["id"], &show["days"], &show["parts"][0]["scene"]), (&json!("friday-night"), &json!(["fri", "sat"]), &json!("Just chatting")));
+    let at = |weekday, minute| Local { day: "2027-01-01".into(), weekday, minute };
+    let none = json!({});
+    for (now, want) in [(at(5, 1189), Due::No), (at(5, 1190), Due::Soon(10)), (at(5, 1199), Due::Soon(1)), (at(5, 1200), Due::Now),
+                        (at(5, 1209), Due::Now), (at(5, 1210), Due::No), (at(4, 1200), Due::No), (at(6, 1200), Due::Now)] {
+        assert_eq!(due(&show, &none, &now), want, "{now:?}");
+    }
+    assert_eq!(due(&show, &json!({"ran": {"friday-night": "2027-01-01"}}), &at(5, 1201)), Due::No, "once a day");
+    assert_eq!(due(&show, &json!({"skip": {"friday-night": "2027-01-01"}}), &at(5, 1200)), Due::No);
+    assert_eq!(due(&show, &json!({"ran": {"friday-night": "2026-12-25"}}), &at(5, 1200)), Due::Now, "last week's is last week's");
+    let mut off = show.clone();
+    off["on"] = json!(false);
+    assert_eq!(due(&off, &none, &at(5, 1200)), Due::No);
+    let now = stage_show::local_now();
+    assert!(now.day.len() == 10 && now.weekday < 7 && now.minute < 1440, "{now:?}");
+
+    for (bad, why) in [
+        (json!({"name": "x", "at": "25:00", "parts": [{"kind": "chat"}]}), "time"),
+        (json!({"name": "x", "days": ["someday"], "parts": [{"kind": "chat"}]}), "days"),
+        (json!({"name": "x", "parts": []}), "parts"),
+        (json!({"name": "x", "parts": [{"kind": "poker"}]}), "a part is"),
+        (json!({"name": "x", "parts": [{"kind": "own"}]}), "prompt"),
+        (json!({"name": "x", "parts": [{"kind": "chat", "minutes": 0}]}), "minute"),
+        (json!({"name": "x", "quiet_minutes": 1, "parts": [{"kind": "chat"}]}), "quiet_minutes"),
+        (json!({"name": "??", "parts": [{"kind": "chat"}]}), "name"),
+    ] {
+        assert!(stage_show::checked(&bad).unwrap_err().contains(why), "{bad}");
+    }
+    // The hash OBS asks for, against its protocol's own worked example.
+    assert_eq!(stage_obs::auth("supersecretpassword", "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=",
+                               "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY="), "1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4=");
 }

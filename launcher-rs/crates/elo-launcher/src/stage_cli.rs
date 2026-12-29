@@ -2,14 +2,15 @@
 //! `stage_mcp.rs`.
 
 use crate::args::Args;
-use crate::stage::{self, DEFAULT_PORT};
-use crate::{stage_chat, stage_ears, stage_live, stage_sources, stage_voice};
+use crate::stage::{self, runnable, DEFAULT_PORT};
+use crate::{stage_chat, stage_ears, stage_guard, stage_live, stage_obs, stage_phone, stage_show, stage_sources, stage_voice};
 use elo_depot::DepotError;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
-elo stage — an agent's body on your screen: a VTuber you run from this machine
+elo stage — an avatar on your screen that an agent speaks through, or you do:
+a VTuber you run from this machine
 
   elo stage                       start the stage and open its desk
   elo stage serve                 start it without opening anything
@@ -19,7 +20,9 @@ elo stage — an agent's body on your screen: a VTuber you run from this machine
                                   expressions (neutral.png, happy.png, …). A
                                   glb pack's `moves` file is put on its body
                                   here, once (animate.html makes one)
-  elo stage set key=value…        name, label, accent (#rrggbb), agent (0x…)
+  elo stage set key=value…        name, label, accent (#rrggbb), agent (0x…),
+                                  look (anime or plain: how a rigged .glb is
+                                  drawn; a new one starts as anime)
   elo stage voice elevenlabs [voice] [model=… speed=… cap=…]
                                   speak with ElevenLabs: asks for your API key
                                   once (kept here, 0600), then lists your voices
@@ -41,6 +44,31 @@ elo stage — an agent's body on your screen: a VTuber you run from this machine
                                   block_words / block_users (a,b,c), links,
                                   bots (true|false)
   elo stage chat as <name> <text…>    a message as a viewer, to try it
+  elo stage guard                 the safety check: a second model reads chat
+                                  before the agent sees it, and the agent's
+                                  lines before anyone hears them
+  elo stage guard claude          check with Claude Haiku: asks for your
+                                  Anthropic API key once (kept here, 0600)
+  elo stage guard -- <command…>   check with a local command: the question in
+                                  JSON on stdin, the verdicts in JSON on stdout
+  elo stage guard test <text…>    what it says of a message, and of a line
+  elo stage guard none            no safety check
+  elo stage quiet on | off        stop the agent now (be right back on screen),
+                                  or let it go on
+  elo stage phone telegram        stop it from your phone: a Telegram bot of
+                                  your own (@BotFather, /newbot) as a remote
+  elo stage phone off             forget the bot
+  elo stage show                  shows: a stream that starts on time, runs its
+                                  parts and ends, with nobody at the desk
+  elo stage show agent -- <command…>  the agent, run once a part: {prompt} in
+                                  an argument is what to do (else it goes last)
+  elo stage show obs [port=4455]  OBS's WebSocket password, asked for once
+  elo stage show add <file.json>  a show: name, at, days, parts
+  elo stage show check [name]     is everything ready? changes nothing
+  elo stage show rehearse [name]  run it now, recorded in OBS, sent nowhere
+  elo stage show start [name]     run it now, live
+  elo stage show end | skip       end the one that is on; call off today's
+  elo stage show remove <name>
   elo stage live                  going live everywhere: the places, and what
                                   to put in OBS (one stream in, a copy to each)
   elo stage live add <platform> [url=…]   twitch, youtube, kick, x, tiktok,
@@ -48,6 +76,8 @@ elo stage — an agent's body on your screen: a VTuber you run from this machine
                                   stream key
   elo stage live remove <id>      take a place off
   elo stage live go | stop        start or stop sending (needs ffmpeg)
+  (be the avatar yourself: on the desk, *be the avatar*. Your microphone moves
+  its mouth; your webcam, if you turn it on, its head and face)
   elo stage ears                  hearing you: the engine, and whether it is on
   elo stage ears elevenlabs       turn your speech into text with ElevenLabs
                                   (the key the voice uses)
@@ -95,7 +125,7 @@ pub fn run(a: &Args, state: &Path, json_out: bool) -> Result<i32, DepotError> {
     let sub = a.positional.first().map(String::as_str);
     match sub {
         None | Some("serve") => {
-            let (_hub, bound) = stage::spawn(state, port).map_err(|e| {
+            let (hub, bound) = stage::spawn(state, port).map_err(|e| {
                 err(format!(
                     "127.0.0.1:{port} is taken ({e}) — is a stage already running? \
                      `elo stage url` prints its address, or pick another with --port"
@@ -112,6 +142,8 @@ pub fn run(a: &Args, state: &Path, json_out: bool) -> Result<i32, DepotError> {
                 println!("  agent  elo stage mcp   (an MCP server; `elo stage help`)");
                 println!("ctrl-c stops it. The urls carry this stage's key: keep them off stream.");
             }
+            // The owner's own stage keeps the shows' clock.
+            stage_show::start(&hub);
             if sub.is_none() {
                 let _ = elo_depot::launch::open_page(&desk);
             }
@@ -150,7 +182,7 @@ pub fn run(a: &Args, state: &Path, json_out: bool) -> Result<i32, DepotError> {
             if json_out {
                 println!("{}", json!({"model": model, "live": live}));
             } else {
-                println!("model set: {}", describe(&model));
+                println!("model set: {}", describe(&model, state));
                 println!("{}", if live { "  the running stage switched to it" } else { "  the stage uses it when it starts" });
             }
             Ok(0)
@@ -176,6 +208,22 @@ pub fn run(a: &Args, state: &Path, json_out: bool) -> Result<i32, DepotError> {
         Some("chat") => chat(a, state, port, &token, json_out),
         Some("live") => live(a, state, port, &token, json_out),
         Some("ears") => ears(a, state, port, &token),
+        Some("guard") => guard(a, state, port, &token),
+        Some("phone") => phone(a, state, port, &token),
+        Some("show") => show(a, state, port, &token),
+        Some("quiet") => {
+            let on = match a.positional.get(1).map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => return Err(err("`elo stage quiet on` or `off`")),
+            };
+            let r = stage::post_local(port, "/quiet", &token, &json!({"on": on, "by": "a terminal"})).map_err(err)?;
+            if r["t"] == "error" {
+                return Err(err(r["why"].as_str().unwrap_or("refused")));
+            }
+            println!("{}", if on { "quiet: be right back on screen until `elo stage quiet off`" } else { "it can talk again" });
+            Ok(0)
+        }
         Some("follow") => {
             let on = match a.positional.get(1).map(String::as_str) {
                 Some("on") => true,
@@ -263,6 +311,210 @@ fn ears(a: &Args, state: &Path, port: u16, token: &str) -> Result<i32, DepotErro
     sync(port, token, state);
     println!("set");
     Ok(0)
+}
+
+fn guard(a: &Args, state: &Path, port: u16, token: &str) -> Result<i32, DepotError> {
+    let rest: Vec<String> = a.positional[1..].to_vec();
+    match rest.first().map(String::as_str) {
+        None => {
+            let cfg = stage::load_config(state);
+            match stage_guard::engine(&cfg) {
+                stage_guard::Engine::None => println!("safety check: none — `elo stage guard claude` sets it up"),
+                stage_guard::Engine::Command(argv) => println!("safety check: {}", argv.join(" ")),
+                stage_guard::Engine::Claude { model } => println!("safety check: Claude ({model}){}",
+                    if stage_guard::key(state).is_some() { "" } else { ", but no key is here: run `elo stage guard claude`" }),
+            }
+            if let Some(why) = http_get_state(port, token).as_ref().and_then(|s| s.pointer("/live/guard/down")).and_then(Value::as_str) {
+                println!("  not answering: {why}");
+            }
+            return Ok(0);
+        }
+        Some("claude") => {
+            let new = if stage_guard::key(state).is_some() { None } else {
+                println!("It needs an Anthropic API key: platform.claude.com → API keys.");
+                println!("It is kept on this machine ({}), sent only to Anthropic.", stage_guard::key_path(state).display());
+                Some(crate::prompt::secret("Anthropic API key: ").map_err(err)?)
+            };
+            println!("asking it one question…");
+            stage_guard::set(state, "claude", new.as_deref().map(String::as_str)).map_err(err)?;
+        }
+        Some("none") => stage_guard::set(state, "none", None).map_err(err)?,
+        Some("test") => {
+            let text = rest[1..].join(" ");
+            if text.is_empty() {
+                return Err(err("test what? — `elo stage guard test <text…>`"));
+            }
+            let engine = stage_guard::engine(&stage::load_config(state));
+            let wait = std::time::Duration::from_secs(20);
+            let tell = |r: Result<Vec<stage_guard::Ruling>, String>| match r.map(|v| v.into_iter().next()) {
+                Ok(Some(stage_guard::Ruling::Pass)) => "passes".to_string(),
+                Ok(Some(stage_guard::Ruling::Block(why))) => format!("stopped: {why}"),
+                Ok(Some(stage_guard::Ruling::Person)) => "held for you: someone may need a person".into(),
+                Ok(None) => "no answer".into(),
+                Err(why) => format!("no answer: {why}"),
+            };
+            println!("from a viewer   {}", tell(stage_guard::judge_within(wait, state, &engine, stage_guard::Side::Viewers,
+                &[1], &json!([{"id": 1, "from": "viewer", "text": text}]))));
+            println!("from the agent  {}", tell(stage_guard::judge_within(wait, state, &engine, stage_guard::Side::Agent,
+                &[1], &json!({"id": 1, "line": text, "answering": null, "said_before": []}))));
+            return Ok(0);
+        }
+        Some(_) => {
+            if !runnable(&rest[0]) {
+                return Err(err(format!("{} isn't a command this machine can run", rest[0])));
+            }
+            let mut cfg = stage::load_config(state);
+            cfg["guard"] = json!({"cmd": rest});
+            stage::save_config(state, &cfg).map_err(err)?;
+        }
+    }
+    let _ = stage::post_local(port, "/config", token, &json!({}));
+    println!("set — `elo stage guard test <text>` tries it");
+    Ok(0)
+}
+
+fn show(a: &Args, state: &Path, port: u16, token: &str) -> Result<i32, DepotError> {
+    let rest: Vec<String> = a.positional[1..].to_vec();
+    let name = rest[1.min(rest.len())..].join(" ");
+    // What only a running stage can do.
+    let ask = |body: Value| -> Result<Value, DepotError> {
+        let r = stage::post_local(port, "/show", token, &body).map_err(|_| err("start the stage first: `elo stage`"))?;
+        if r["t"] == "error" { Err(err(r["why"].as_str().unwrap_or("refused"))) } else { Ok(r["got"].clone()) }
+    };
+    match rest.first().map(String::as_str) {
+        None => {
+            let p = stage_show::public(state);
+            for s in p["shows"].as_array().into_iter().flatten() {
+                let days: Vec<&str> = s["days"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                println!("{} {:<20} {} {}", if s["on"] == true { "●" } else { "○" }, s["name"].as_str().unwrap_or(""),
+                         s["at"].as_str().unwrap_or(""), if days.len() == 7 { "every day".into() } else { days.join(" ") });
+                for x in s["parts"].as_array().into_iter().flatten() {
+                    println!("    {:>3} min  {}", x["minutes"].as_f64().unwrap_or(0.0), x["name"].as_str().unwrap_or(""));
+                }
+            }
+            if p["shows"].as_array().is_none_or(Vec::is_empty) {
+                println!("no shows yet: the desk makes one, or `elo stage show add <file.json>`");
+            }
+            if p["agent"] != true {
+                println!("no agent is set: `elo stage show agent -- <command…> {{prompt}}`");
+            }
+            if let Some(on) = http_get_state(port, token).and_then(|s| s.pointer("/live/show").cloned()).filter(Value::is_object) {
+                println!("on now: {}, {}", on["name"].as_str().unwrap_or(""), on["part"].as_str().unwrap_or(""));
+            }
+            Ok(0)
+        }
+        Some("agent") => {
+            if rest.len() < 2 || !runnable(&rest[1]) {
+                return Err(err("which command? — `elo stage show agent -- tarshish chat -q {prompt}`"));
+            }
+            stage_show::set_agent(state, &rest[1..]).map_err(err)?;
+            let _ = stage::post_local(port, "/config", token, &json!({}));
+            println!("set: each part of a show runs {}", rest[1..].join(" "));
+            Ok(0)
+        }
+        Some("obs") => {
+            if let Some(p) = rest[1..].iter().find_map(|x| x.strip_prefix("port=")) {
+                let p: u16 = p.parse().map_err(|_| err("port=4455 is OBS's own"))?;
+                let mut cfg = stage::load_config(state);
+                cfg["show_obs_port"] = json!(p);
+                stage::save_config(state, &cfg).map_err(err)?;
+            }
+            println!("In OBS: Tools → WebSocket Server Settings → Enable, then Show Connect Info.");
+            let p = crate::prompt::secret("server password (empty for none): ").map_err(err)?;
+            stage_obs::save_password(state, &p).map_err(err)?;
+            let scenes = stage_obs::Obs::connect(state).and_then(|mut o| o.scenes()).map_err(err)?;
+            println!("connected. Its scenes: {}", scenes.join(", "));
+            Ok(0)
+        }
+        Some("add") => {
+            let raw = std::fs::read(&name).map_err(|e| err(format!("{name}: {e}")))?;
+            let doc: Value = serde_json::from_slice(&raw).map_err(|e| err(format!("{name}: {e}")))?;
+            let list = doc.as_array().cloned().unwrap_or_else(|| vec![doc]);
+            for s in &list {
+                let s = stage_show::keep(state, s).map_err(err)?;
+                println!("added {}, {} at {}", s["name"].as_str().unwrap_or(""), if s["on"] == true { "on" } else { "off" },
+                         s["at"].as_str().unwrap_or(""));
+            }
+            let _ = stage::post_local(port, "/config", token, &json!({}));
+            Ok(0)
+        }
+        Some("remove") => {
+            let id = stage_show::find(state, &name).ok_or_else(|| err("there is no show by that name"))?;
+            stage_show::remove(state, &id).map_err(err)?;
+            let _ = stage::post_local(port, "/config", token, &json!({}));
+            println!("removed");
+            Ok(0)
+        }
+        Some("check") => {
+            println!("{}", ask(json!({"act": "check", "name": name}))?.as_str().unwrap_or("ready"));
+            Ok(0)
+        }
+        Some(verb @ ("start" | "rehearse")) => {
+            println!("checking everything first…");
+            ask(json!({"act": "start", "name": name, "rehearse": verb == "rehearse"}))?;
+            println!("{}", if verb == "start" { "it's on. `elo stage show end` ends it" } else {
+                "rehearsing: OBS records it and sends it nowhere. `elo stage show end` ends it" });
+            Ok(0)
+        }
+        Some("end") => {
+            ask(json!({"act": "end"}))?;
+            println!("ending it, and the stream");
+            Ok(0)
+        }
+        // A show's own (`stage_show::watch`), not for typing.
+        Some("watch") => {
+            stage_show::watch(state);
+            Ok(0)
+        }
+        Some("skip") => {
+            println!("{} is off for today", ask(json!({"act": "skip"}))?.as_str().unwrap_or("it"));
+            Ok(0)
+        }
+        Some(other) => Err(err(format!("{other:?} — agent, obs, add, check, rehearse, start, end, skip or remove"))),
+    }
+}
+
+fn phone(a: &Args, state: &Path, port: u16, token: &str) -> Result<i32, DepotError> {
+    match a.positional.get(1).map(String::as_str) {
+        None => {
+            let p = stage_phone::public(state);
+            match (p["bot"].as_str(), p["paired"] == true) {
+                (Some(bot), true) => println!("your phone: @{bot} on Telegram"),
+                (Some(bot), false) => println!("@{bot} is waiting for its code: run `elo stage phone telegram` again"),
+                _ => println!("no phone: `elo stage phone telegram`"),
+            }
+            Ok(0)
+        }
+        Some("off") => {
+            if stage::post_local(port, "/phone", token, &json!({})).is_err() {
+                return Err(err("start the stage first: `elo stage`"));
+            }
+            println!("forgotten");
+            Ok(0)
+        }
+        Some("telegram") => {
+            if http_get_state(port, token).is_none() {
+                return Err(err("start the stage first (`elo stage`): it is what your phone talks to"));
+            }
+            println!("In Telegram, open @BotFather, send /newbot, and copy the token it gives you.");
+            println!("Make one just for this: a bot answers one program.");
+            let t = crate::prompt::secret("bot token: ").map_err(err)?;
+            let r = stage::post_local(port, "/phone", token, &json!({"token": t.trim()})).map_err(err)?;
+            if r["t"] == "error" {
+                return Err(err(r["why"].as_str().unwrap_or("refused")));
+            }
+            println!("Now send {} to @{} from your phone.", r["code"].as_str().unwrap_or("?"), r["bot"].as_str().unwrap_or("?"));
+            for _ in 0..300 {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if stage_phone::public(state)["paired"] == true {
+                    println!("your phone is the remote");
+                    return Ok(0);
+                }
+            }
+            Err(err("no code came in ten minutes: run it again"))
+        }
+        Some(other) => Err(err(format!("{other:?} — telegram or off"))),
+    }
 }
 
 fn voice(a: &Args, state: &Path, port: u16, token: &str) -> Result<i32, DepotError> {
@@ -568,16 +820,31 @@ fn sync(port: u16, token: &str, state: &Path) -> bool {
             patch[k] = v.clone();
         }
     }
-    stage::post_local(port, "/config", token, &patch).is_ok_and(|r| r["t"] != "error")
+    match stage::post_local(port, "/config", token, &patch) {
+        Ok(r) if r["t"] == "error" => {
+            eprintln!("the running stage refused it: {}", r["why"].as_str().unwrap_or("?"));
+            false
+        }
+        Ok(_) => true,
+        Err(_) => false,   // no stage is running; it reads the file when one starts
+    }
 }
 
-fn describe(model: &Value) -> String {
+fn describe(model: &Value, state: &Path) -> String {
     match model["kind"].as_str() {
         Some("vrm") => format!("the 3D model {}", model["file"].as_str().unwrap_or("?")),
         Some("glb") => format!(
-            "the rigged model {}{}{}",
+            "the rigged model {}{}{}{}",
             model["file"].as_str().unwrap_or("?"),
-            if model["face"].is_object() { ", with a face to draw" } else { " (no face: it won't blink or move its mouth)" },
+            if model["look"] == "anime" { ", drawn as anime" } else { "" },
+            if model["face"].is_object() {
+                ", with a face to draw"
+            } else if crate::stage_tracking::has_shapes(
+                &stage::dir(state).join("models").join(model["file"].as_str().unwrap_or(""))) {
+                ", with a face that moves"
+            } else {
+                " (no face: it won't blink or move its mouth)"
+            },
             match model["clips"].as_object() {
                 Some(c) if !c.is_empty() => format!(", moves: {}", c.keys().cloned().collect::<Vec<_>>().join(", ")),
                 _ => String::new(),
@@ -590,16 +857,3 @@ fn describe(model: &Value) -> String {
     }
 }
 
-/// Is this a program on PATH, or a file that exists?
-fn runnable(cmd: &str) -> bool {
-    let p = Path::new(cmd);
-    if p.components().count() > 1 {
-        return p.is_file();
-    }
-    let exts: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|d| exts.iter().any(|e| d.join(format!("{cmd}{e}")).is_file()))
-        })
-        .unwrap_or(false)
-}

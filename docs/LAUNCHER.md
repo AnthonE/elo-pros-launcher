@@ -1,7 +1,7 @@
 ---
 status: live
 lane: [platform]
-updated: 2026-11-02
+updated: 2026-12-29
 about: "the desktop client — the 2003 Steam client ripped and pointed at Elo: what it is, the three things it may never become, the manifest/depot seam a game plugs into, how it is packaged for Linux and Windows, and how Gates arrives on it when its desktop build ships. §6c is friends: who is playing where, a Join that follows them, and the signed changes, from the terminal or the window. §10o is the UX pass: the shelves that had no buttons, the stock dialogs, the lock screen and the icons. §10p is the second: shelves that scroll, a smaller library icon, and the rows that were being drawn off the window. §10q is Chat in the window, read straight off the relay so it survives the origin, and linking its key to the wallet (and unlinking it). §10r is the wallet: recovery words, balances read off the chain, and sends checked and shown before the passphrase. §10s is trading: `elo trade` and the Pairs window. §10t is the same account on Solana: one set of words, two addresses, sends on either chain and moves between them. §10u is Skins: selling our items on OpenSea from `elo skins` and the window, the one typed-data signature. §10v is the October review of every crate: signing, the door, installs, the windows and the command line. §10w is speed: parallel installs, faster hashing and unlock, and no network on the window's thread. §10x is game mode: GameMode on Linux, above-normal priority on Windows, and the booster tricks it refuses. §10y is the stage: an agent's body on your screen for OBS, a VRM, a rigged glb with moves, or pictures with captions and a voice (ElevenLabs built in), driven by the agent over a local MCP tool; the owner's own voice through a microphone and its body's moves in Gates reaching it; viewers' chat from Twitch, YouTube and Kick reaching it past the owner's filters; going live everywhere from one OBS stream; and posting recordings to YouTube. §10z is the rig desk: clips moved between any two humanoid rigs, a clip as a VRMA, a model as a README block, in `crates/elo-rig` and in the browser at animate.html. §10zb is crash dumps: the folder a game writes one to, and the offer to send it, with a bug report, after a crash."
 ---
 
@@ -2427,6 +2427,77 @@ every line stay on the machine.
   rest; `bones` names the head, neck and arms where the usual Rigify, Mixamo
   and VRoid names miss; `clips.dance` plays in the brb layout. A bare `.glb`
   works too, posed but faceless.
+- **The anime look** (2026-12-27: *"they need to be anime like"*). A rigged
+  glTF is drawn in two flat tones with an ink line round it
+  (`stage/anime.js`), its normals evened out so a generated mesh's bumps don't
+  show, and its face, where a pack measured one, lit as a single clean shape.
+  Every newly set `.glb` gets it; `"look": "plain"` in the pack, `elo stage set
+  look=plain` or the desk's checkbox gives the file's own materials back. A
+  pack may add `glow`, the colour that shines (`"#5fe3b0"`), and `outline`, the
+  line's width in millimetres (0 to 6, 1.6 if unsaid). The model's file never
+  changes. A VRM and pictures bring their own look.
+- **The safety check** (2026-12-28: *"Merge and build it"*, to the plan for an
+  agent that streams with nobody at the desk). `elo stage guard claude`, or
+  *Safety* on the desk: Claude Haiku, with the owner's own Anthropic key, reads
+  each viewer's message before the agent can, and each line and card of the
+  agent's before it shows (`src/stage_guard.rs`). A line is judged with the
+  message it answers and the lines before it, beside the voice being made, so a
+  passed line waits on whichever is slower. It fails shut: no answer, a late one
+  or one that doesn't add up leaves chat held for the owner and the line unsaid.
+  What it stops of a viewer's is not kept; what it stops of the agent's the desk
+  shows. Someone who may be in danger is held, marked, and sent to the owner.
+  Any command can judge instead (`elo stage guard -- <command…>`): the rules, the
+  words and the shape of the answer come in as JSON on stdin. What the owner
+  types on the desk isn't checked. The agent has no way to change any of this.
+- **The stop**: *stop the agent* on the desk, `elo stage quiet on`, or the
+  owner's phone. The line stops, viewers see *be right back*, and the agent's
+  `say`, `card`, `move` and `layout` are refused until the owner lifts it; a
+  stage that restarts comes back quiet. The phone is a Telegram bot of the
+  owner's that this machine polls (`src/stage_phone.rs`): no port opens, and it
+  answers the one private chat that sent the code the stage showed. It can also
+  end the stream, when the stage is what is sending it, and it writes when the
+  safety check stops answering.
+- **Shows** (2026-12-28: *"Merge and build runner"*). `elo stage show`, or *Show*
+  on the desk: a time, some days, and parts (`chat`, `gates`, `cup`, or `own`
+  with a `prompt`). `src/stage_show.rs` starts the owner's agent once a part with
+  that part's prompt (`elo stage show agent -- <command…> {prompt}`, set by the
+  CLI alone), cuts OBS to its scene, and has OBS start and stop the stream over
+  its own WebSocket (`src/stage_obs.rs`). It checks everything first, ten minutes
+  before and again at the time, and says what is missing; it keeps trying for ten
+  minutes. It won't go live without the safety check. No line for
+  `quiet_minutes`: *be right back*, and the agent is started again; three
+  failures in twenty minutes end the show. The owner's stop holds a show, for
+  twenty minutes. Every ending goes through one place, which ends what OBS is
+  sending and tells the phone if it can't. For a stage that crashes or is closed
+  there is a second process, `elo stage show watch`, holding a pipe to it: when
+  the pipe closes and the show hadn't ended, it stops the agent and the stream.
+  The page OBS shows covers itself too, ten seconds after the stage goes. Only
+  the stage the owner opened keeps the clock, not one an agent's tool started.
+- **Be the avatar yourself** (2026-12-28: *"build for triple t but also make
+  webcam optional"*). On the desk, *be the avatar*: your microphone moves its
+  mouth (`stage/you.js` reads which vowel you are near from the sound's
+  resonances), and *use my webcam too*, off until you tick it, moves its head,
+  eyes and face. The desk's page does the listening and looking and sends the
+  hub a few numbers, thirty times a second; no sound and no picture leaves the
+  page, and people hear you through the microphone you add in OBS. It runs off
+  the sound card's clock, so it keeps going in a tab behind a game. The avatar
+  is your mirror; how you sit for the first half second is its rest, and *this
+  is my resting face* takes that again. It works on a VRM, a glb and pictures
+  (which slide and tilt). While you talk the *AI agent* label is off; an
+  agent's line still plays, with the label, and has the mouth while it does.
+  Only the desk may send it (`you`, `src/stage_tracking.rs`).
+- **The face tracker** is Google's MediaPipe Face Landmarker (Apache 2.0),
+  18 MB fetched the first time the webcam is turned on, each file checked
+  against a sha256 in `stage_tracking.rs`. Its code tries to report usage to
+  Google; the page may connect to this hub and nowhere else, which stops it, so
+  `connect-src` never gains a host.
+- **A face with shapes.** A glb whose meshes carry ARKit's shape names
+  (`jawOpen`, `eyeBlinkLeft`, `browInnerUp`, …) needs no `face` block: lines,
+  blinks, glances, *happy*, *angry*, *sad*, *relaxed* and *surprised* all use
+  them, for an agent as for you. A shape that can't go straight there comes in
+  steps (`eyeBlinkLeft_50` is it half shut). `avatars/triple-t/make_face.py`
+  gave Triple T his. Over a looping clip the head keeps most of the way toward
+  the viewer.
 - **Moves** (2026-10-29: *"wire it into elo stage for tarshish"*). A glb
   pack's `moves` names a file of clips (a `.glb` or `.vrma`, any humanoid
   rig), and its `clips` names a use for each (`idle`, `talk`, `wave`, …),

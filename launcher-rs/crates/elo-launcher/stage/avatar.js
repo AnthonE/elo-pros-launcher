@@ -3,9 +3,12 @@
 //   setExpression(name)   setLook(at)   setLevel(0..1)   faces()   dispose()
 //   setMouth(shape, open) the line's mouth: aa ih ou ee oh, mm (closed) or
 //                         '' (at rest); null hands the mouth back to the level
+//   setYou(frame, mouth)  a person moving it (`you.js`): its head and face are
+//                         theirs, and its mouth too if `mouth`; null lets go
 // and both keep themselves alive between lines: breathing, blinking, glancing.
 
 import { fileUrl } from './link.js';
+import { anime } from './anime.js';
 
 const now = () => performance.now() / 1000;
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
@@ -40,6 +43,24 @@ class Glance {
   }
 }
 
+// ── a person moving it ──────────────────────────────────────────────────────
+
+// Frames come thirty times a second and are eased into; if they stop, the
+// body goes back to moving by itself.
+class You {
+  constructor() { this.f = null; this.at = 0; this.mine = false; this.head = [0, 0, 0, 0, 0, 0]; }
+  set(frame, mouth) { this.f = frame; this.at = now(); this.mine = !!mouth; }
+  step(t, dt) {
+    if (this.f && t - this.at > 1) this.f = null;
+    const want = this.f?.head;
+    for (let i = 0; i < 6; i++) this.head[i] = ease(this.head[i], want ? want[i] : 0, want ? 20 : 4, dt);
+  }
+  get face() { return this.f?.face || null; }
+  get gaze() { return this.f?.gaze || null; }
+  // The mouth to show: theirs, else the line's.
+  mouth(line) { return this.f && this.mine ? { shape: this.f.mouth?.[0] ?? '', open: this.f.mouth?.[1] ?? 0 } : line; }
+}
+
 // ── pictures ────────────────────────────────────────────────────────────────
 
 export class PictureAvatar {
@@ -69,8 +90,10 @@ export class PictureAvatar {
     this.t0 = now();
     this.ready = Promise.all(Object.values(this.imgs).map((i) => i.decode().catch(() => {})));
     this.show(this.face, false);
+    this.you = new You();
     this.raf = requestAnimationFrame(() => this.tick(now()));
   }
+  setYou(frame, mouth) { this.you.set(frame, mouth); }
   faces() { return Object.keys(this.imgs).filter((f) => !f.endsWith('-talk')); }
   setExpression(name) { if (this.imgs[name]) { this.face = name; } }
   setLook(at) { this.glance.at = at in LOOK ? at : 'viewer'; }
@@ -85,17 +108,21 @@ export class PictureAvatar {
     const dt = Math.min(0.1, t - last);
     this.lv = ease(this.lv, this.level, 18, dt);
     this.glance.step(t, dt);
+    this.you.step(t, dt);
+    const m = this.you.mouth(this.mouth);
     // A talking frame holds a little, so the mouth doesn't flicker per sample.
     // With a line's mouth, it opens on the open shapes and shuts on m, b, p.
-    const open = this.mouth ? this.mouth.shape && this.mouth.shape !== 'mm' && this.mouth.open > 0.25 : this.lv > 0.14;
-    if (open) this.talkHold = t + (this.mouth ? 0.05 : 0.09);
+    const open = m ? m.shape && m.shape !== 'mm' && m.open > 0.25 : this.lv > 0.14;
+    if (open) this.talkHold = t + (m ? 0.05 : 0.09);
     this.show(this.face, t < this.talkHold);
     const breathe = Math.sin((t - this.t0) * 1.6) * 0.006;
     const bounce = this.lv * 0.045;
     const sway = Math.sin((t - this.t0) * 0.7) * 0.6;
-    const x = this.glance.x * 1.6;
-    const y = -this.glance.y * 1.0 - bounce * 100;
-    const rot = sway + this.glance.x * 2.2;
+    // A picture can't turn: it slides and tilts with your head.
+    const h = this.you.head;
+    const x = this.glance.x * 1.6 + h[0] * 9 + h[3] * 60;
+    const y = -this.glance.y * 1.0 - bounce * 100 + h[1] * 6 - h[4] * 40;
+    const rot = sway + this.glance.x * 2.2 - h[2] * 22;
     this.el.style.transform =
       `translate(${x}%, ${y}%) rotate(${rot}deg) scale(${1 + breathe + bounce * 0.4}, ${1 + breathe - bounce * 0.15})`;
     this.raf = requestAnimationFrame(() => this.tick(t));
@@ -140,9 +167,11 @@ export class VrmAvatar {
     this.viseme = 'aa';
     this.visemeAt = 0;
     this.mouth = null;
+    this.you = new You();
     this.resize = new ResizeObserver(() => this.fit());
     this.resize.observe(host);
   }
+  setYou(frame, mouth) { this.you.set(frame, mouth); }
   async open(gltf) {
     const V = this.V;
     const vrm = gltf.userData.vrm;
@@ -199,23 +228,29 @@ export class VrmAvatar {
     const em = vrm.expressionManager;
     this.lv = ease(this.lv, this.level, 20, dt);
     this.glance.step(t, dt);
+    this.you.step(t, dt);
+    const yours = this.you.face;
 
     // The face: ease every face toward 0 except the one asked for.
     if (em) {
+      const both = (n) => ((yours?.[n + 'Left'] || 0) + (yours?.[n + 'Right'] || 0)) / 2;
+      const felt = yours ? { happy: both('mouthSmile'), sad: both('mouthFrown'), angry: both('browDown') * 0.8 } : {};
       for (const n of this.faces()) {
-        const want = n === this.face && n !== 'neutral' ? 1 : 0;
+        const want = Math.max(n === this.face && n !== 'neutral' ? 1 : 0, (felt[n] || 0) * 0.8);
         this.weights[n] = ease(this.weights[n] || 0, want, 8, dt);
         em.setValue(n, this.weights[n]);
       }
       // The mouth: the line's own shapes when it carries them; else a
       // viseme per syllable-ish, its size the voice's level.
-      const m = this.mouth;
+      const m = this.you.mouth(this.mouth);
+      const jaw = yours && this.you.mine ? yours : null;
       if (!m && t > this.visemeAt) {
         this.viseme = VISEMES[(Math.random() * VISEMES.length) | 0];
         this.visemeAt = t + 0.08 + Math.random() * 0.1;
       }
       for (const v of VISEMES) {
-        const want = m ? (v === m.shape ? m.open : 0)
+        const seen = !jaw ? 0 : v === 'aa' ? jaw.jawOpen || 0 : v === 'ou' ? jaw.mouthPucker || 0 : 0;
+        const want = m ? Math.max(v === m.shape ? m.open : 0, seen)
           : v === this.viseme ? this.lv * (v === 'aa' ? 1 : 0.8) : this.lv * 0.15;
         this.weights[v] = ease(this.weights[v] || 0, want, m ? 28 : 30, dt);
         em.setValue(v, this.weights[v]);
@@ -227,7 +262,11 @@ export class VrmAvatar {
         blink = p < 1 ? Math.sin(p * Math.PI) : 0;
         if (p >= 1) this.blinkAt = t + 1.8 + Math.random() * 4.5;
       }
-      em.setValue('blink', this.face === 'happy' || this.face === 'relaxed' ? 0 : blink);
+      const shut = this.face === 'happy' || this.face === 'relaxed';
+      const own = yours && em.getExpression('blinkLeft') && em.getExpression('blinkRight');
+      em.setValue('blink', shut || own ? 0 : yours ? both('eyeBlink') : blink);
+      if (em.getExpression('blinkLeft')) em.setValue('blinkLeft', own && !shut ? yours.eyeBlinkLeft || 0 : 0);
+      if (em.getExpression('blinkRight')) em.setValue('blinkRight', own && !shut ? yours.eyeBlinkRight || 0 : 0);
     }
 
     // The body: breathing, a slow sway, a nod while talking.
@@ -245,9 +284,15 @@ export class VrmAvatar {
       b.neck.rotation.x = -this.glance.y * 0.1 + this.lv * Math.sin(s * 9) * 0.04;
     }
     if (b.head) b.head.rotation.z = Math.sin(s * 0.5) * 0.03 + this.glance.x * -0.04;
+    const [yaw, nod, tilt, across, up, near] = this.you.head;
+    if (b.neck) { b.neck.rotation.y += yaw * 0.4; b.neck.rotation.x += nod * 0.4; b.neck.rotation.z = tilt * 0.4; }
+    if (b.head) { b.head.rotation.y = yaw * 0.6; b.head.rotation.x = nod * 0.6; b.head.rotation.z += tilt * 0.6; }
+    if (b.spine) { b.spine.rotation.z -= across * 0.8; b.spine.rotation.x = near * 0.6; }
+    vrm.scene.position.set(across * 0.4, up * 0.25, 0);
 
     // The eyes follow a point in front of the face.
-    this.target.position.set(this.glance.x * 0.6, (this.headY || 1.4) + this.glance.y * 0.35, 1.2);
+    const [gx, gy] = this.you.gaze || [this.glance.x, this.glance.y];
+    this.target.position.set(gx * 0.6 + yaw, (this.headY || 1.4) + gy * 0.35 - nod, 1.2);
 
     vrm.update(dt);
     this.renderer.render(this.scene, this.camera);
@@ -287,6 +332,59 @@ const PARTS = {
 };
 const sanitize = (n) => String(n).replace(/\s/g, '_').replace(/[\[\].:/]/g, '');
 
+// A face with shapes: the ones a face tracker names (ARKit's), found on any of
+// the model's meshes. `eyeBlink_L` is read as eyeBlinkLeft. A shape whose way
+// there is not a straight line may come in steps, `eyeBlinkLeft_50` being it
+// half shut.
+class Shapes {
+  constructor(root) {
+    this.on = new Map();
+    root.traverse((o) => {
+      if (!o.morphTargetInfluences || !o.morphTargetDictionary) return;
+      const steps = {};
+      for (const [raw, i] of Object.entries(o.morphTargetDictionary)) {
+        const [, n, at] = /^(.*?)(?:_(\d\d))?$/.exec(raw);
+        const name = n.replace(/_L$/, 'Left').replace(/_R$/, 'Right');
+        (steps[name] ||= []).push([at ? at / 100 : 1, i]);
+      }
+      for (const [name, list] of Object.entries(steps)) {
+        list.sort((a, b) => a[0] - b[0]);
+        if (!this.on.has(name)) this.on.set(name, []);
+        this.on.get(name).push([o.morphTargetInfluences, list]);
+      }
+    });
+  }
+  has(name) { return this.on.has(name); }
+  set(name, w) {
+    for (const [out, list] of this.on.get(name) || []) {
+      let from = 0;
+      let before = -1;
+      for (const [, i] of list) out[i] = 0;
+      for (const [to, i] of list) {
+        if (w <= to || i === list[list.length - 1][1]) {
+          const k = clamp((w - from) / (to - from), 0, 1);
+          out[i] = k;
+          if (before >= 0) out[before] = 1 - k;
+          break;
+        }
+        from = to;
+        before = i;
+      }
+    }
+  }
+}
+const pair = (n, w) => ({ [n + 'Left']: w, [n + 'Right']: w });
+// What each face is made of, for a model with shapes.
+const FACES = {
+  happy: { ...pair('eyeSquint', 0.75), ...pair('mouthSmile', 1), ...pair('browOuterUp', 0.6) },
+  angry: { ...pair('browDown', 1), ...pair('mouthFrown', 0.7), ...pair('eyeSquint', 0.4) },
+  sad: { browInnerUp: 1, ...pair('mouthFrown', 1), ...pair('eyeBlink', 0.25) },
+  relaxed: { ...pair('eyeBlink', 0.5), ...pair('mouthSmile', 0.4) },
+  surprised: { browInnerUp: 0.8, ...pair('browOuterUp', 1), jawOpen: 0.4, mouthPucker: 0.6 },
+};
+// A mouth's shapes, wide open: how far the jaw drops and the lips round.
+const JAW = { aa: [1, 0], oh: [0.7, 0.6], ou: [0.35, 1], ee: [0.35, 0], ih: [0.45, 0] };
+
 // How a mouth shape opens: width and height against the mouth's full size.
 const OPEN = { aa: [1, 1], oh: [0.6, 0.85], ou: [0.42, 0.5], ee: [0.95, 0.38], ih: [0.72, 0.45] };
 
@@ -303,13 +401,18 @@ export class GltfAvatar {
     host.appendChild(this.renderer.domElement);
     this.scene = new V.Scene();
     this.camera = new V.PerspectiveCamera(24, 1, 0.05, 30);
-    const sun = new V.DirectionalLight(0xffffff, Math.PI * 0.9);
-    sun.position.set(0.6, 1.2, 1.4);
-    this.scene.add(sun, new V.HemisphereLight(0xffffff, 0x445566, 1.2));
     this.root = gltf.scene;
     this.root.traverse((o) => { o.frustumCulled = false; });
     this.scene.add(this.root);
     this.root.updateMatrixWorld(true);
+    // How it is drawn: the anime look (`anime.js`), or as its file lights it.
+    this.look = model.look === 'anime' ? anime(V, this.root, model) : null;
+    if (this.look) this.look.light(this.scene);
+    else {
+      const sun = new V.DirectionalLight(0xffffff, Math.PI * 0.9);
+      sun.position.set(0.6, 1.2, 1.4);
+      this.scene.add(sun, new V.HemisphereLight(0xffffff, 0x445566, 1.2));
+    }
     this.bones = {};
     for (const [part, names] of Object.entries(PARTS)) {
       const want = model.bones?.[part] ? [sanitize(model.bones[part])] : names;
@@ -330,9 +433,19 @@ export class GltfAvatar {
     this.lids = [];
     this.mouthMesh = null;
     if (model.face) this.makeFace(model.face);
+    // Or it has one of its own that moves.
+    this.shapes = new Shapes(this.root);
+    this.feel = {};
+    this.jaw = [0, 0];
+    this.you = new You();
     this.armsDown();
     this.rest = new Map();
     for (const b of Object.values(this.bones)) this.rest.set(b, b.quaternion.clone());
+    // How the head stands when it faces the viewer: as it was modelled.
+    this.root.updateMatrixWorld(true);
+    this.ahead = this.bones.head?.getWorldQuaternion(new V.Quaternion()).invert();
+    this.posed = new Map();
+    for (const b of Object.values(this.bones)) this.posed.set(b, b.quaternion.clone());
     this.clips = [...(gltf.animations || []), ...moves];
     this.mixer = this.clips.length ? new V.AnimationMixer(this.root) : null;
     this.actions = new Map();
@@ -346,6 +459,7 @@ export class GltfAvatar {
     const box = new V.Box3().setFromObject(this.root);
     this.height = Math.max(0.5, box.max.y - box.min.y);
     this.floor = box.min.y;
+    this.top = box.max.y;
     this.resize = new ResizeObserver(() => this.fit());
     this.resize.observe(host);
     this.fit();
@@ -367,8 +481,9 @@ export class GltfAvatar {
     const geo = new V.PlaneGeometry(w, h);
     geo.translate(0, -h / 2, 0);
     const opts = { map: tex, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4 };
-    const mat = lit ? new V.MeshStandardMaterial({ ...opts, color: color || 0xffffff, roughness: 0.75, metalness: 0 })
-      : new V.MeshBasicMaterial(opts);
+    const mat = !lit ? new V.MeshBasicMaterial(opts)
+      : this.look ? new V.MeshBasicMaterial({ ...opts, color: this.look.patch })
+        : new V.MeshStandardMaterial({ ...opts, color: color || 0xffffff, roughness: 0.75, metalness: 0 });
     const mesh = new V.Mesh(geo, mat);
     mesh.renderOrder = 2;
     const n = new V.Vector3(...spot.normal).normalize();
@@ -409,7 +524,7 @@ export class GltfAvatar {
     // The lid patch comes out a little past the eye, to cover its lashes.
     for (const e of face.eyes || []) {
       const spot = { ...e, size: [e.size[0] * 1.15, e.size[1] * 1.2] };
-      this.lids.push({ blink: this.overlay(spot, lid(false), true), happy: this.overlay(spot, lid(true), true) });
+      this.lids.push({ left: e.at[0] > 0, blink: this.overlay(spot, lid(false), true), happy: this.overlay(spot, lid(true), true) });
     }
     if (face.mouth) {
       const inside = face.mouth_color || '#3a1822';
@@ -467,15 +582,28 @@ export class GltfAvatar {
       this.camera.lookAt(0, y, 0);
     } else {
       // A bust: above the head to mid-chest, as the VRM is framed.
-      const y = this.headY || 1.4;
-      const span = (this.height * 0.42) / Math.min(1, this.camera.aspect / 0.62);
+      let y = this.headY || 1.4;
+      let tall = this.height * 0.42;
+      let aim = y - this.height * 0.05;
+      // A head taller than that leaves room for is fitted whole.
+      const over = this.top + this.height * 0.05;
+      if (over > aim + tall / 2) {
+        const under = y - this.height * 0.16;
+        tall = over - under;
+        aim = y = (over + under) / 2;
+      }
+      const span = tall / Math.min(1, this.camera.aspect / 0.62);
       this.camera.position.set(0, y, span / (2 * tan));
-      this.camera.lookAt(0, y - this.height * 0.05, 0);
+      this.camera.lookAt(0, aim, 0);
     }
     this.camera.updateProjectionMatrix();
   }
 
   faces() {
+    if (this.shapes.on.size) {
+      const has = Object.keys(FACES).filter((f) => Object.keys(FACES[f]).some((n) => this.shapes.has(n)));
+      if (has.length) return ['neutral', ...has];
+    }
     if (!this.lids.length && !this.mouthMesh) return ['neutral'];
     return ['neutral', ...(this.lids.length ? ['happy'] : []), ...(this.mouthMesh ? ['surprised'] : [])];
   }
@@ -483,6 +611,7 @@ export class GltfAvatar {
   setLook(at) { this.glance.at = at in LOOK ? at : 'viewer'; }
   setLevel(x) { this.level = clamp(x, 0, 1); }
   setMouth(shape, open = 0) { this.mouth = shape == null ? null : { shape, open }; }
+  setYou(frame, mouth) { this.you.set(frame, mouth); }
   setLayout(name) {
     this.layout = name;
     this.fit();
@@ -542,6 +671,21 @@ export class GltfAvatar {
     bone.quaternion.premultiply(p.clone().invert().multiply(r).multiply(p));
   }
 
+  // A clip was made to be seen from any side; here someone is watching. Most
+  // of the way it turns the head from them comes back off, in what loops. A
+  // move played once (a nod, a bow) is left as it is.
+  faceViewer(dt) {
+    const h = this.bones.head;
+    this.hold = ease(this.hold || 0, this.action && !this.once && this.layout !== 'brb' ? 0.7 : 0, 5, dt);
+    if (!h?.parent || this.hold < 0.01) return;
+    const V = this.V;
+    h.updateWorldMatrix(true, false);
+    const off = h.getWorldQuaternion(new V.Quaternion()).multiply(this.ahead);   // turned from ahead, in the world
+    const back = new V.Quaternion().slerp(off.invert(), this.hold);
+    const p = h.parent.getWorldQuaternion(new V.Quaternion());
+    h.quaternion.premultiply(p.clone().invert().multiply(back).multiply(p));
+  }
+
   tick(last) {
     const V = this.V;
     const t = now();
@@ -549,22 +693,25 @@ export class GltfAvatar {
     const s = t - this.t0;
     this.lv = ease(this.lv, this.level, 20, dt);
     this.glance.step(t, dt);
+    this.you.step(t, dt);
+    const yours = this.you.face;
     const b = this.bones;
+    // The turns added by hand last time come off first: the mixer writes a
+    // bone only when its clip moves it, so on a still one they would add up.
+    for (const [bone, q] of this.posed) bone.quaternion.copy(q);
     if (this.mixer) this.mixer.update(dt);
     // A move eases back into the loop just before its last frame.
     if (this.once && this.once.time >= this.once.getClip().duration * 0.97 - Math.min(0.35, this.once.getClip().duration * 0.3)) this.back();
+    if (!this.action) for (const [bone, q] of this.rest) bone.quaternion.copy(q);
+    for (const [bone, q] of this.posed) q.copy(bone.quaternion);
+    const X = new V.Vector3(1, 0, 0), Y = new V.Vector3(0, 1, 0), Z = new V.Vector3(0, 0, 1);
+    this.faceViewer(dt);
     if (this.action) {
       // The clip holds the body; the eyes still go where they are sent, and
       // the head nods with the voice, on top of whatever the clip says.
-      const X = new V.Vector3(1, 0, 0), Y = new V.Vector3(0, 1, 0);
-      const on = (part) => b[part] && this.action.tracked?.has(b[part].name);
-      if (on('neck')) {
-        this.turn(b.neck, Y, this.glance.x * 0.14);
-        this.turn(b.neck, X, -this.glance.y * 0.08 + this.lv * Math.sin(s * 9) * 0.03);
-      }
+      this.turn(b.neck, Y, this.glance.x * 0.14);
+      this.turn(b.neck, X, -this.glance.y * 0.08 + this.lv * Math.sin(s * 9) * 0.03);
     } else {
-      for (const [bone, q] of this.rest) bone.quaternion.copy(q);
-      const X = new V.Vector3(1, 0, 0), Y = new V.Vector3(0, 1, 0), Z = new V.Vector3(0, 0, 1);
       this.turn(b.spine, Z, Math.sin(s * 0.6) * 0.02);
       this.turn(b.chest, X, Math.sin(s * 1.6) * 0.012);
       this.turn(b.neck, Y, this.glance.x * 0.18);
@@ -574,6 +721,18 @@ export class GltfAvatar {
       this.turn(b.upper_arm_r, Z, -Math.sin(s * 1.6) * 0.012);
     }
 
+    // Your own head, on top of that: tilt, nod, turn, half at the neck.
+    const [yaw, nod, tilt, across, up, near] = this.you.head;
+    this.turn(b.spine, Z, -across * 0.7);
+    this.turn(b.spine, X, near * 0.5);
+    for (const [bone, k] of b.head && b.neck ? [[b.neck, 0.45], [b.head, 0.55]] : [[b.head || b.neck, 1]]) {
+      this.turn(bone, Z, tilt * k);
+      this.turn(bone, X, nod * k);
+      this.turn(bone, Y, yaw * k);
+    }
+    if (this.layout !== 'brb') this.root.position.set(across * 0.4, up * 0.25, 0);
+    else this.root.position.set(0, 0, 0);
+
     // The eyes: a blink now and then, or ^^ while happy.
     let blink = 0;
     if (t > this.blinkAt) {
@@ -581,20 +740,24 @@ export class GltfAvatar {
       blink = p < 1 ? Math.sin(p * Math.PI) : 0;
       if (p >= 1) this.blinkAt = t + 1.8 + Math.random() * 4.5;
     }
+    const smiling = yours && (yours.mouthSmileLeft + yours.mouthSmileRight) / 2 > 0.6;
     for (const l of this.lids) {
-      const happy = this.face === 'happy';
+      const happy = this.face === 'happy' || smiling;
+      const shut = yours ? yours[l.left ? 'eyeBlinkLeft' : 'eyeBlinkRight'] || 0 : blink;
       l.happy.visible = happy;
-      l.blink.visible = !happy && blink > 0.02;
-      l.blink.scale.y = Math.max(0.02, blink);
+      l.blink.visible = !happy && shut > 0.02;
+      l.blink.scale.y = Math.max(0.02, shut);
     }
+    if (this.shapes.on.size) this.moveFace(dt, blink);
 
     // The mouth: the line's shapes, or the level when a line carries none;
     // a small round one held while surprised.
     if (this.mouthMesh) {
-      const m = this.mouth;
+      const m = this.you.mouth(this.mouth);
       let want = [0, 0];
       if (m && OPEN[m.shape]) want = OPEN[m.shape].map((x) => x * m.open);
       else if (!m && this.lv > 0.05) want = OPEN.aa.map((x) => x * this.lv * 0.8);
+      if (yours && this.you.mine) want = [Math.max(want[0], yours.jawOpen * (1 - 0.5 * (yours.mouthPucker || 0))), Math.max(want[1], yours.jawOpen)];
       if (this.face === 'surprised' && want[1] < 0.45) want = [0.45, 0.6];
       this.open.w = ease(this.open.w, want[0], 28, dt);
       this.open.h = ease(this.open.h, want[1], 28, dt);
@@ -606,6 +769,36 @@ export class GltfAvatar {
     this.raf = requestAnimationFrame(() => this.tick(t));
   }
 
+  // A face with shapes: the one asked for, your own over it, then the mouth,
+  // the blink and the eyes, which move too fast to ease with the rest.
+  moveFace(dt, blink) {
+    const S = this.shapes;
+    const yours = this.you.face;
+    const asked = FACES[this.face] || {};
+    const f = this.feel;
+    for (const n of new Set([...Object.keys(f), ...Object.keys(asked), ...Object.keys(yours || {})])) {
+      if (n === 'jawOpen' && yours && !this.you.mine) continue;
+      f[n] = ease(f[n] || 0, Math.max(asked[n] || 0, yours?.[n] || 0), yours ? 26 : 8, dt);
+    }
+    const m = this.you.mouth(this.mouth);
+    let want = [0, 0];
+    if (m && JAW[m.shape]) want = JAW[m.shape].map((x) => x * m.open);
+    else if (!m && this.lv > 0.05) want = [this.lv * 0.8, 0];
+    // The camera sees the jaw; the microphone only keeps it from staying shut.
+    if (yours && this.you.mine) want = [want[0] * 0.45, want[1] * 0.45];
+    this.jaw = this.jaw.map((x, i) => ease(x, want[i], 28, dt));
+    const w = { ...f };
+    w.jawOpen = Math.max(f.jawOpen || 0, this.jaw[0]);
+    w.mouthPucker = Math.max(f.mouthPucker || 0, f.mouthFunnel || 0, this.jaw[1]);
+    if (!yours) for (const e of ['eyeBlinkLeft', 'eyeBlinkRight']) w[e] = Math.max(f[e] || 0, blink);
+    const [x, y] = this.you.gaze || [this.glance.x, this.glance.y];
+    w.eyeLookOutLeft = w.eyeLookInRight = Math.max(0, x);
+    w.eyeLookInLeft = w.eyeLookOutRight = Math.max(0, -x);
+    w.eyeLookUpLeft = w.eyeLookUpRight = Math.max(0, y);
+    w.eyeLookDownLeft = w.eyeLookDownRight = Math.max(0, -y);
+    for (const [n, v] of Object.entries(w)) S.set(n, clamp(v, 0, 1));
+  }
+
   dispose() {
     cancelAnimationFrame(this.raf);
     this.resize.disconnect();
@@ -613,6 +806,7 @@ export class GltfAvatar {
       o.geometry?.dispose?.();
       for (const m of [].concat(o.material || [])) { m.map?.dispose?.(); m.dispose?.(); }
     });
+    this.look?.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }

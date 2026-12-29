@@ -52,9 +52,9 @@ pub const DEFAULT_PORT: u16 = 7357;
 
 /// What a driver may ask for. The list is the whole of a driver's authority,
 /// so it is a constant and a test pins it.
-pub const OPS: [&str; 16] = ["hello", "say", "expression", "look", "layout", "card", "clear",
+pub const OPS: [&str; 17] = ["hello", "say", "expression", "look", "layout", "card", "clear",
                               "spoken", "ready", "chat", "chat_read", "chat_mod",
-                              "hush", "event", "feed_read", "move"];
+                              "hush", "event", "feed_read", "move", "you"];
 pub const LAYOUTS: [&str; 5] = ["corner", "center", "full", "hidden", "brb"];
 pub const LOOKS: [&str; 6] = ["viewer", "left", "right", "up", "down", "around"];
 /// The six expressions every VRM 1.0 model carries. A PNG pack names its own.
@@ -78,13 +78,15 @@ const VOICE_TIMEOUT: Duration = Duration::from_secs(30);
 // from npm tarballs checked against the registry's own integrity hash
 // (`stage/vendor/build.sh`); `tests/stage.rs` pins its sha256.
 
-const ASSETS: [(&str, &str, &[u8]); 8] = [
+const ASSETS: [(&str, &str, &[u8]); 10] = [
     ("/", "text/html; charset=utf-8", include_bytes!("../stage/desk.html")),
     ("/stage", "text/html; charset=utf-8", include_bytes!("../stage/stage.html")),
     ("/stage.css", "text/css; charset=utf-8", include_bytes!("../stage/stage.css")),
     ("/stage.js", "text/javascript; charset=utf-8", include_bytes!("../stage/stage.js")),
     ("/avatar.js", "text/javascript; charset=utf-8", include_bytes!("../stage/avatar.js")),
+    ("/anime.js", "text/javascript; charset=utf-8", include_bytes!("../stage/anime.js")),
     ("/desk.js", "text/javascript; charset=utf-8", include_bytes!("../stage/desk.js")),
+    ("/you.js", "text/javascript; charset=utf-8", include_bytes!("../stage/you.js")),
     ("/link.js", "text/javascript; charset=utf-8", include_bytes!("../stage/link.js")),
     ("/vendor.js", "text/javascript; charset=utf-8", include_bytes!("../stage/vendor.js")),
 ];
@@ -235,6 +237,9 @@ pub fn import(state: &Path, paths: &[PathBuf]) -> Result<Value, String> {
         let kind = if model_ext(&paths[0].to_string_lossy()) == Some(".glb") { "glb" } else { "vrm" };
         let f = copy_in(&paths[0], &models)?;
         cfg["model"] = json!({"kind": kind, "file": f});
+        if kind == "glb" {
+            glb_look(&json!({}), &mut cfg["model"])?;
+        }
     } else {
         let mut files = Map::new();
         let mut first = None;
@@ -270,6 +275,7 @@ pub fn pack_model(pack: &Value, mut fetch: impl FnMut(&str) -> Result<String, St
         Some("glb") => {
             let f = pack.get("file").and_then(Value::as_str).ok_or("a glb pack names its `file`")?;
             let mut out = json!({"kind": "glb", "file": fetch(f)?});
+            glb_look(pack, &mut out)?;
             if let Some(face) = pack.get("face") {
                 out["face"] = glb_face(face)?;
             }
@@ -307,6 +313,30 @@ pub fn pack_model(pack: &Value, mut fetch: impl FnMut(&str) -> Result<String, St
         _ => Err("stage-pack.json: `kind` is vrm, glb or png".into()),
     }
 }
+
+/// How a rigged glb is drawn (`stage/anime.js`): `look` is `anime` (what a
+/// model gets when it says nothing) or `plain`, its file's own materials under
+/// a soft light. With the anime look, `glow` is the colour that shines (its
+/// piping, a visor) and `outline` the ink line's width in millimetres.
+pub fn glb_look(pack: &Value, out: &mut Value) -> Result<(), String> {
+    let look = match pack.get("look") {
+        None => "anime",
+        Some(l) => l.as_str().filter(|l| DRAWN.contains(l)).ok_or("look is anime or plain")?,
+    };
+    out["look"] = json!(look);
+    if let Some(c) = pack.get("glow") {
+        out["glow"] = c.as_str()
+            .filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|c| json!(c)).ok_or("glow is a colour like #5fe3b0")?;
+    }
+    if let Some(w) = pack.get("outline") {
+        out["outline"] = w.as_f64().filter(|w| (0.0..=6.0).contains(w))
+            .map(|w| json!(w)).ok_or("outline is a width in millimetres, 0 to 6")?;
+    }
+    Ok(())
+}
+
+pub const DRAWN: [&str; 2] = ["anime", "plain"];
 
 /// A glb pack's moves, made its own: the clips its `clips` names from the
 /// `moves` file are retargeted onto the model's bare skeleton (`elo_rig`), in
@@ -353,10 +383,13 @@ pub fn bake_moves(models: &Path, model: &mut Value) -> Result<(), String> {
 
 /// A glb pack's face: `skin` and `mouth_color` (#rrggbb), `eyes` (one or two)
 /// and `mouth`, each `{at, normal, size}` in the model's own metres at rest.
+///
+/// It reads its own answer back: a saved model is sent to a running stage as
+/// it was kept, so what a pack left out is null (or no eyes) there, not wrong.
 pub fn glb_face(v: &Value) -> Result<Value, String> {
     let colour = |k: &str| -> Result<Value, String> {
         match v.get(k) {
-            None => Ok(Value::Null),
+            None | Some(Value::Null) => Ok(Value::Null),
             Some(c) => c.as_str()
                 .filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()))
                 .map(|c| json!(c)).ok_or_else(|| format!("face.{k} is a colour like #f2eef0")),
@@ -377,13 +410,14 @@ pub fn glb_face(v: &Value) -> Result<Value, String> {
     };
     let eyes = match v.get("eyes") {
         None => vec![],
+        Some(Value::Array(a)) if a.is_empty() => vec![],
         Some(e) => {
             let a = e.as_array().filter(|a| (1..=2).contains(&a.len())).ok_or("face.eyes is one or two spots")?;
             a.iter().map(|p| spot(p).map_err(|w| format!("face.eyes: {w}"))).collect::<Result<_, _>>()?
         }
     };
     let mouth = match v.get("mouth") {
-        None => Value::Null,
+        None | Some(Value::Null) => Value::Null,
         Some(m) => spot(m).map_err(|w| format!("face.mouth: {w}"))?,
     };
     Ok(json!({"skin": colour("skin")?, "mouth_color": colour("mouth_color")?, "eyes": eyes, "mouth": mouth}))
@@ -456,18 +490,49 @@ pub struct Hub {
     feed: VecDeque<Value>,
     /// Where following the agent on the island stands, for the desk.
     game_status: Value,
+    /// The desk whose owner is being the avatar right now, by client id.
+    you: Option<u64>,
+    /// Viewers' messages waiting for the safety check (`stage_guard.rs`), the
+    /// ones it is reading, those of them the platform has since taken down (by
+    /// id), and whether something is working through them.
+    guard_q: VecDeque<Value>,
+    guard_reading: Vec<Value>,
+    guard_gone: Vec<Value>,
+    guard_busy: bool,
+    /// Why the safety check isn't answering, while it isn't.
+    guard_down: Option<String>,
+    /// What it stopped the agent saying, newest last, for the desk alone.
+    stopped: VecDeque<Value>,
+    /// The agent's last few lines: a line is judged in the light of them.
+    said: VecDeque<String>,
+    /// The owner told the agent to stop talking, and from where. Kept on disk
+    /// too (`quiet`), so a stage that restarts comes back quiet.
+    quiet: Option<String>,
+    layout_before: Option<Value>,
+    pairing: Option<crate::stage_phone::Pairing>,
+    phone_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// The show that is on (`stage_show.rs`), and what the last one came to.
+    show: Option<crate::stage_show::Live>,
+    last_show: Option<String>,
+    /// When the agent last had a line said, and the one being said now.
+    spoke: Option<Instant>,
+    saying: Option<(u64, Instant)>,
+    /// Lines said, viewers answered and lines stopped, since a show began.
+    counts: (u64, u64, u64),
 }
 
 pub type Shared = Arc<Mutex<Hub>>;
 
 impl Hub {
     pub fn new(state: &Path, token: String, port: u16) -> Hub {
+        let quiet = std::fs::read_to_string(dir(state).join("quiet")).ok().map(|by| clean_text(&by, NAME_MAX));
         Hub {
             state: state.to_path_buf(),
             token,
             port,
             cfg: load_config(state),
-            live: json!({"expression": null, "look": "viewer", "layout": "corner",
+            live: json!({"expression": null, "look": "viewer",
+                          "layout": if quiet.is_some() { "brb" } else { "corner" },
                           "card": null, "caption": null, "expressions": []}),
             clients: Vec::new(),
             audio: VecDeque::new(),
@@ -482,6 +547,180 @@ impl Hub {
             uploads: json!({}),
             feed: VecDeque::new(),
             game_status: Value::Null,
+            you: None,
+            guard_q: VecDeque::new(),
+            guard_reading: Vec::new(),
+            guard_gone: Vec::new(),
+            guard_busy: false,
+            guard_down: None,
+            stopped: VecDeque::new(),
+            said: VecDeque::new(),
+            quiet,
+            layout_before: None,
+            pairing: None,
+            phone_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            show: None,
+            last_show: None,
+            spoke: None,
+            saying: None,
+            counts: (0, 0, 0),
+        }
+    }
+
+    pub fn show(&self) -> Option<crate::stage_show::Live> {
+        self.show.clone()
+    }
+
+    pub fn set_show(&mut self, s: Option<crate::stage_show::Live>) {
+        self.show = s;
+        self.tell_show();
+    }
+
+    pub fn change_show(&mut self, f: impl FnOnce(&mut crate::stage_show::Live)) {
+        if let Some(s) = self.show.as_mut() {
+            f(s);
+            self.tell_show();
+        }
+    }
+
+    pub fn set_last_show(&mut self, words: String) {
+        self.last_show = Some(words);
+    }
+
+    fn tell_show(&mut self) {
+        let msg = json!({"t": "show", "show": self.show.as_ref().map(|s| s.public()), "last": self.last_show});
+        self.tell_desk(&msg);
+    }
+
+    pub fn start_counting(&mut self) {
+        self.counts = (0, 0, 0);
+        self.spoke = None;
+    }
+
+    /// Lines said, lines stopped by the safety check, viewers answered.
+    pub fn counted(&self) -> (u64, u64, u64) {
+        self.counts
+    }
+
+    pub fn last_said(&self) -> Option<Instant> {
+        self.spoke
+    }
+
+    /// Is a line still being said? One no page reports back is let go after
+    /// as long as it could take.
+    pub fn mid_line(&self) -> bool {
+        self.saying.is_some_and(|(_, until)| Instant::now() < until)
+    }
+
+    pub fn is_quiet(&self) -> bool {
+        self.quiet.is_some()
+    }
+
+    pub fn guard_is_down(&self) -> bool {
+        self.guard_down.is_some()
+    }
+
+    /// Pages showing the stage, not counting the desk's own preview.
+    pub fn screens(&self) -> usize {
+        self.clients.iter().filter(|c| c.role == "view" && c.name != "desk preview").count()
+    }
+
+    pub fn pairing(&self) -> Option<crate::stage_phone::Pairing> {
+        self.pairing.clone()
+    }
+
+    pub fn set_pairing(&mut self, p: Option<crate::stage_phone::Pairing>) {
+        self.pairing = p;
+    }
+
+    pub fn phone_gen(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.phone_gen)
+    }
+
+    /// The next messages for the safety check, oldest first. None left: the
+    /// one working through them is done, said under the same lock.
+    pub fn guard_take(&mut self, most: usize) -> Vec<Value> {
+        let n = most.min(self.guard_q.len());
+        self.guard_busy = n > 0;
+        self.guard_reading = self.guard_q.drain(..n).collect();
+        self.guard_reading.clone()
+    }
+
+    fn role(&self, id: Option<u64>) -> &str {
+        id.and_then(|id| self.clients.iter().find(|c| c.id == id)).map_or("", |c| c.role.as_str())
+    }
+
+    /// What the desk alone may see: words that were held or stopped.
+    fn tell_desk(&mut self, msg: &Value) {
+        let text = msg.to_string();
+        self.clients.retain(|c| c.role != "desk" || c.tx.send(text.clone()).is_ok());
+    }
+
+    /// [`Hub::snapshot`] as one kind of client may have it. Only the desk gets
+    /// messages no one has passed yet, and lines that were stopped.
+    fn snapshot_for(&self, role: &str) -> Value {
+        let mut snap = self.snapshot();
+        if role != "desk" {
+            if let Some(chat) = snap["chat"].as_array_mut() {
+                chat.retain(|m| m["state"] == "new" || m["state"] == "read");
+            }
+            snap["live"]["guard"] = json!({"down": self.guard_down.is_some()});
+            snap["config"]["show"] = Value::Null;
+        }
+        snap
+    }
+
+    /// Everyone's state, each their own.
+    fn broadcast_state(&mut self) {
+        let desk = self.snapshot().to_string();
+        let rest = self.snapshot_for("").to_string();
+        self.clients.retain(|c| c.tx.send(if c.role == "desk" { desk.clone() } else { rest.clone() }).is_ok());
+    }
+
+    /// Whether the safety check is answering. Its owner hears when it stops
+    /// and when it is back, not at every message between.
+    fn guard_health(&mut self, trouble: Option<&String>) {
+        let was = self.guard_down.is_some();
+        self.guard_down = trouble.cloned();
+        if was == trouble.is_some() {
+            return;
+        }
+        self.tell_guard();
+        let who = agent_name(&self.state);
+        crate::stage_phone::tell(&self.state, match trouble {
+            Some(why) => format!("The safety check isn't answering ({why}). {who} stays quiet and chat waits on your desk until it does."),
+            None => format!("The safety check is back. {who} can talk again."),
+        });
+    }
+
+    fn guard_live(&self) -> Value {
+        json!({"down": self.guard_down, "stopped": self.stopped.iter().collect::<Vec<_>>()})
+    }
+
+    fn tell_guard(&mut self) {
+        let msg = json!({"t": "guard", "guard": self.guard_live()});
+        self.tell_desk(&msg);
+    }
+
+    /// The answer to anything the agent would show, while its owner has it on
+    /// quiet. The desk is the owner's hand and isn't held.
+    fn hushed(&self, from: Option<u64>) -> Option<Value> {
+        self.quiet.as_ref().filter(|_| self.role(from) != "desk").map(|_| json!({"t": "error", "quiet": true,
+            "why": "your owner has put you on quiet: nothing you say or do shows until they lift it. listen still works"}))
+    }
+
+    /// Keep a viewer's message: the desk sees every one, the agent the ones
+    /// that are for it.
+    fn chat_keep(&mut self, msg: Value) {
+        self.chat.push_back(msg.clone());
+        while self.chat.len() > CHAT_KEPT {
+            self.chat.pop_front();
+        }
+        let ev = json!({"t": "chat", "msg": msg});
+        if msg["state"] == "new" {
+            self.broadcast(&ev);
+        } else {
+            self.tell_desk(&ev);
         }
     }
 
@@ -519,6 +758,14 @@ impl Hub {
         config["ears"] = crate::stage_ears::public(&self.state, &self.config());
         live["game_status"] = self.game_status.clone();
         live["moves"] = json!(self.moves());
+        live["you"] = json!(self.you.is_some());
+        live["quiet"] = json!(self.quiet);
+        live["guard"] = self.guard_live();
+        config["guard"] = crate::stage_guard::public(&self.state, &load_config(&self.state));
+        config["phone"] = crate::stage_phone::public(&self.state);
+        config["show"] = crate::stage_show::public(&self.state);
+        live["show"] = json!(self.show.as_ref().map(|s| s.public()));
+        live["last_show"] = json!(self.last_show);
         json!({
             "t": "state",
             "config": config,
@@ -534,6 +781,12 @@ impl Hub {
     fn broadcast(&mut self, msg: &Value) {
         let text = msg.to_string();
         self.clients.retain(|c| c.tx.send(text.clone()).is_ok());
+    }
+
+    /// To the stage pages alone: what comes thirty times a second.
+    fn to_pages(&mut self, msg: &Value) {
+        let text = msg.to_string();
+        self.clients.retain(|c| c.role != "view" || c.tx.send(text.clone()).is_ok());
     }
 
     /// The uses a glb pack names (`idle`, `wave`, …): what `move` plays.
@@ -569,11 +822,15 @@ pub fn apply(hub: &Shared, op: &Value, from: Option<u64>) -> Value {
                 c.role = role.into();
                 c.name = name;
             }
-            let snap = h.snapshot();
+            let snap = h.snapshot_for(h.role(from));
             h.broadcast(&json!({"t": "clients", "clients": snap["clients"]}));
             snap
         }
         "say" => {
+            let desk = h.role(from) == "desk";
+            if let Some(no) = h.hushed(from) {
+                return no;
+            }
             let text = clean_text(s("text").unwrap_or(""), SAY_MAX);
             if text.is_empty() {
                 return json!({"t": "error", "why": "say needs `text`"});
@@ -601,23 +858,25 @@ pub fn apply(hub: &Shared, op: &Value, from: Option<u64>) -> Value {
             };
             let id = h.next;
             h.next += 1;
-            // A line's expression lasts the line; the standing one is
-            // `expression`'s, so a reconnecting page shows that.
-            h.live["caption"] = json!(text);
-            let voice = crate::stage_voice::of(&load_config(&h.state));
-            if voice == crate::stage_voice::Voice::Page {
-                let ev = json!({"t": "say", "id": id, "text": text, "expression": expression,
-                                "audio": null, "quote": quote,
-                                "mouth": crate::stage_voice::mouth_from_text(&text)});
-                h.broadcast(&ev);
-            } else {
-                // The voice runs off the lock; the line goes out when its
-                // audio is ready, or without it (the page's voice) if it failed.
+            let disk = load_config(&h.state);
+            let voice = crate::stage_voice::of(&disk);
+            // The voice runs off the lock, and beside the safety check rather
+            // than after it: what it makes goes out only once `go` says so.
+            let go = (voice != crate::stage_voice::Voice::Page).then(|| {
+                let (go, gone) = channel::<bool>();
                 let hub = Arc::clone(hub);
-                let state = h.state.clone();
+                let (state, text, expression, quote) = (h.state.clone(), text.clone(), expression.clone(), quote.clone());
                 std::thread::spawn(move || {
                     let got = crate::stage_voice::render_timed(&state, &voice, &text);
+                    if gone.recv() != Ok(true) {
+                        return;
+                    }
                     let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
+                    // Put on quiet while it was being made: never said.
+                    if h.quiet.is_some() && !desk {
+                        h.broadcast(&json!({"t": "spoken", "id": id, "cut": true}));
+                        return;
+                    }
                     let (audio, why, mouth) = match got {
                         Ok((bytes, ctype, mouth)) => {
                             h.audio.push_back((id, bytes, ctype));
@@ -632,6 +891,41 @@ pub fn apply(hub: &Shared, op: &Value, from: Option<u64>) -> Value {
                                     "audio": audio, "voice_error": why, "quote": quote, "mouth": mouth});
                     h.broadcast(&ev);
                 });
+                go
+            });
+            // The agent's own words, judged before anyone hears them. What the
+            // owner types on the desk is the owner's.
+            if !desk {
+                let before: Vec<String> = h.said.iter().cloned().collect();
+                let state = h.state.clone();
+                drop(h);
+                let ruled = checked(hub, &state, &disk, "line", &text, &quote, &before);
+                h = hub.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(no) = ruled.err().or_else(|| h.hushed(from)) {
+                    return no;
+                }
+                h.spoke = Some(Instant::now());
+                h.counts.0 += 1;
+                h.counts.2 += u64::from(!quote.is_null());
+                h.saying = Some((id, Instant::now() + speak_estimate(&text) + Duration::from_secs(5)));
+                h.said.push_back(text.clone());
+                while h.said.len() > 4 {
+                    h.said.pop_front();
+                }
+            }
+            // A line's expression lasts the line; the standing one is
+            // `expression`'s, so a reconnecting page shows that.
+            h.live["caption"] = json!(text);
+            match go {
+                Some(go) => {
+                    let _ = go.send(true);
+                }
+                None => {
+                    let ev = json!({"t": "say", "id": id, "text": text, "expression": expression,
+                                    "audio": null, "quote": quote,
+                                    "mouth": crate::stage_voice::mouth_from_text(&text)});
+                    h.broadcast(&ev);
+                }
             }
             let views = h.clients.iter().filter(|c| c.role == "view").count();
             json!({"t": "ack", "op": "say", "id": id, "views": views})
@@ -647,6 +941,9 @@ pub fn apply(hub: &Shared, op: &Value, from: Option<u64>) -> Value {
         // One of the body's moves, played once (`idle`, `talk` and `dance`
         // also play on their own: at rest, while a line plays, on brb).
         "move" => {
+            if let Some(no) = h.hushed(from) {
+                return no;
+            }
             let known = h.moves();
             match s("name").and_then(expr_name).filter(|n| known.contains(n)) {
                 Some(n) => {
@@ -667,6 +964,9 @@ pub fn apply(hub: &Shared, op: &Value, from: Option<u64>) -> Value {
             json!({"t": "ack", "op": "look", "at": at})
         }
         "layout" => {
+            if let Some(no) = h.hushed(from) {
+                return no;
+            }
             let name = s("name").unwrap_or("");
             if !LAYOUTS.contains(&name) {
                 return json!({"t": "error", "why": format!("layout is one of {}", LAYOUTS.join(", "))});
@@ -680,6 +980,23 @@ pub fn apply(hub: &Shared, op: &Value, from: Option<u64>) -> Value {
             let body = clean_text(s("body").unwrap_or(""), CARD_MAX);
             if title.is_empty() && body.is_empty() {
                 return json!({"t": "error", "why": "a card needs a `title` or a `body`"});
+            }
+            // A card is read by everyone watching, as a line is heard.
+            if h.role(from) != "desk" {
+                if let Some(no) = h.hushed(from) {
+                    return no;
+                }
+                let both = format!("{title}\n{body}");
+                if crate::stage_chat::Filter::from_cfg(&h.cfg).blocked_word(&both).is_some() {
+                    return json!({"t": "error", "why": "that card has a word the owner blocked; put it another way"});
+                }
+                let (state, disk) = (h.state.clone(), load_config(&h.state));
+                drop(h);
+                let ruled = checked(hub, &state, &disk, "card", &both, &Value::Null, &[]);
+                h = hub.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(no) = ruled.err().or_else(|| h.hushed(from)) {
+                    return no;
+                }
             }
             let seconds = op.get("seconds").and_then(Value::as_u64).unwrap_or(10).clamp(2, 600);
             let now = std::time::SystemTime::now()
@@ -708,10 +1025,42 @@ pub fn apply(hub: &Shared, op: &Value, from: Option<u64>) -> Value {
             if h.spoken.len() > 64 {
                 h.spoken.remove(0);
             }
+            if h.saying.is_some_and(|(s, _)| s <= id) {
+                h.saying = None;
+            }
             // `cut`: the line stopped because the owner started talking.
             let cut = op.get("cut").and_then(Value::as_bool).unwrap_or(false);
             h.broadcast(&json!({"t": "spoken", "id": id, "cut": cut}));
             json!({"t": "ack", "op": "spoken"})
+        }
+        // You as the avatar (`stage_tracking.rs`): one measurement from the
+        // desk, or `on: false`. Only a desk may: a body a person is moving
+        // isn't labelled an AI agent, so an agent can't claim to be one.
+        "you" => {
+            let desk = from.filter(|id| h.clients.iter().any(|c| c.id == *id && c.role == "desk"));
+            let Some(id) = desk else {
+                return json!({"t": "error", "why": "only the desk can be the avatar"});
+            };
+            if op.get("on") == Some(&json!(false)) {
+                if h.you == Some(id) {
+                    h.you = None;
+                    h.broadcast(&json!({"t": "you", "on": false}));
+                }
+                return json!({"t": "ack", "op": "you"});
+            }
+            if h.you.is_some_and(|other| other != id) {
+                return json!({"t": "error", "why": "another desk is being the avatar"});
+            }
+            match crate::stage_tracking::frame(op) {
+                Ok(frame) => {
+                    if h.you.replace(id).is_none() {
+                        h.broadcast(&json!({"t": "you", "on": true}));
+                    }
+                    h.to_pages(&frame);
+                    json!({"t": "ack", "op": "you"})
+                }
+                Err(why) => json!({"t": "error", "why": why}),
+            }
         }
         // The owner started talking: every stage stops the line it is saying
         // and drops the ones queued behind it.
@@ -741,7 +1090,7 @@ pub fn apply(hub: &Shared, op: &Value, from: Option<u64>) -> Value {
                 }
             }
             let left = h.feed.iter().filter(|m| m["state"] == "new").count();
-            json!({"t": "feed", "items": out, "left": left, "game_status": h.game_status})
+            json!({"t": "feed", "items": out, "left": left, "game_status": h.game_status, "quiet": h.quiet.is_some()})
         }
         // From a stage page: the expressions the loaded model carries (a VRM
         // can carry custom ones the hub cannot know until it is loaded).
@@ -801,8 +1150,7 @@ pub fn apply(hub: &Shared, op: &Value, from: Option<u64>) -> Value {
                             m["state"] = json!("dropped");
                         }
                     }
-                    let snap = h.snapshot();
-                    h.broadcast(&snap);
+                    h.broadcast_state();
                     json!({"t": "ack", "op": "chat_mod"})
                 }
                 Some(a @ ("approve" | "drop")) => {
@@ -824,7 +1172,7 @@ pub fn apply(hub: &Shared, op: &Value, from: Option<u64>) -> Value {
     }
 }
 
-fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -835,8 +1183,8 @@ const CHAT_KEPT: usize = 120;
 const FEED_KEPT: usize = 60;
 const FEED_TEXT_MAX: usize = 400;
 
-/// Something for the agent besides chat: the owner's words (`owner`) or a
-/// game's (`game`). Kept, shown on the desk, and woken on by `listen`.
+/// Something for the agent besides chat: the owner's words (`owner`), a
+/// game's (`game`) or the show runner's (`show`). Kept, shown on the desk, and woken on by `listen`.
 pub fn feed_in(hub: &Shared, kind: &str, from: &str, text: &str) -> Value {
     let text = clean_text(text, FEED_TEXT_MAX);
     if text.is_empty() {
@@ -845,7 +1193,7 @@ pub fn feed_in(hub: &Shared, kind: &str, from: &str, text: &str) -> Value {
     let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
     // The owner's blocked words hold here too: a game reporting a player's
     // name is a stranger's words reaching the agent.
-    if kind != "owner" && crate::stage_chat::Filter::from_cfg(&h.cfg).blocked_word(&text).is_some() {
+    if kind == "game" && crate::stage_chat::Filter::from_cfg(&h.cfg).blocked_word(&text).is_some() {
         return json!({"t": "dropped", "why": "a blocked word"});
     }
     let id = h.next;
@@ -901,12 +1249,230 @@ pub fn chat_in(hub: &Shared, platform: &str, from: &str, login: &str, badge: &st
     let msg = json!({"id": id, "platform": platform, "from": from, "login": clean_text(login, NAME_MAX),
                      "badge": badge, "text": text, "at": now, "state": state,
                      "pid": pid.map(|p| clean_text(p, 64))});
-    h.chat.push_back(msg.clone());
-    while h.chat.len() > CHAT_KEPT {
-        h.chat.pop_front();
+    if crate::stage_guard::engine(&load_config(&h.state)) == crate::stage_guard::Engine::None {
+        h.chat_keep(msg);
+        return json!({"t": "ack", "op": "chat", "id": id, "state": state});
     }
-    h.broadcast(&json!({"t": "chat", "msg": msg}));
-    json!({"t": "ack", "op": "chat", "id": id, "state": state})
+    // The safety check reads it first. Until then nobody is shown it, the desk
+    // included: what is stopped is never kept.
+    h.guard_q.push_back(msg);
+    while h.guard_q.len() > crate::stage_guard::WAITING_MAX {
+        if let Some(m) = h.guard_q.pop_front() {
+            h.tell_desk(&json!({"t": "chat_dropped", "from": m["from"], "why": "too much chat at once to check"}));
+        }
+    }
+    if !std::mem::replace(&mut h.guard_busy, true) {
+        let hub = Arc::clone(hub);
+        std::thread::spawn(move || crate::stage_guard::run_queue(hub));
+    }
+    json!({"t": "ack", "op": "chat", "id": id, "state": "checking"})
+}
+
+/// What the safety check said of some viewers' messages, in their order.
+pub fn guard_ruled(hub: &Shared, batch: Vec<Value>, got: Result<Vec<crate::stage_guard::Ruling>, String>) {
+    use crate::stage_guard::Ruling;
+    let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
+    h.guard_health(got.as_ref().err());
+    let gone = std::mem::take(&mut h.guard_gone);
+    let mut rulings = got.ok().map(Vec::into_iter);
+    for mut m in batch {
+        let ruling = rulings.as_mut().and_then(Iterator::next);
+        if gone.contains(&m["id"]) {
+            continue;
+        }
+        match ruling {
+            Some(Ruling::Pass) => {}
+            Some(Ruling::Block(why)) => {
+                h.tell_desk(&json!({"t": "chat_dropped", "from": m["from"], "why": format!("safety check: {why}")}));
+                continue;
+            }
+            Some(Ruling::Person) => {
+                m["state"] = json!("held");
+                m["flag"] = json!("person");
+                let words = format!("Someone in chat may need a person. {} on {}: {}", m["from"].as_str().unwrap_or("a viewer"),
+                                    m["platform"].as_str().unwrap_or("chat"), m["text"].as_str().unwrap_or(""));
+                crate::stage_phone::tell(&h.state, words);
+            }
+            // Never read is never passed: the owner decides.
+            None => {
+                m["state"] = json!("held");
+                m["flag"] = json!("unchecked");
+            }
+        }
+        h.chat_keep(m);
+    }
+}
+
+/// The safety check on the agent's own words. `Err` is the answer it gets.
+/// Takes the hub's lock itself, and never while it waits.
+fn checked(hub: &Shared, state: &Path, disk: &Value, what: &str, text: &str, answering: &Value, before: &[String])
+           -> Result<(), Value> {
+    let engine = crate::stage_guard::engine(disk);
+    if engine == crate::stage_guard::Engine::None {
+        return Ok(());
+    }
+    let got = crate::stage_guard::line(state, &engine, text, answering, before);
+    let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
+    h.guard_health(got.as_ref().err());
+    match got {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => {
+            h.counts.1 += 1;
+            h.stopped.push_back(json!({"at": now_secs(), "what": what, "text": text, "why": why}));
+            while h.stopped.len() > 20 {
+                h.stopped.pop_front();
+            }
+            h.tell_guard();
+            Err(json!({"t": "error", "why": format!("the safety check stopped that {what} ({why}), and nobody saw it. Say something else, not the same thing in other words")}))
+        }
+        Err(_) => Err(json!({"t": "error", "why": format!("the safety check isn't answering, so that {what} wasn't shown. Your owner has been told. Play on, and try again in a minute")})),
+    }
+}
+
+// ── quiet: the owner's stop ──────────────────────────────────────────────────
+
+/// What the agent is called, for messages about it.
+pub fn agent_name(state: &Path) -> String {
+    load_config(state)["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Your agent").to_string()
+}
+
+/// Send everyone the state again.
+pub fn refresh(hub: &Shared) {
+    hub.lock().unwrap_or_else(|p| p.into_inner()).broadcast_state();
+}
+
+/// Stop the agent, now: the line it is saying, whatever is queued, the card,
+/// and everything it tries until this is lifted. Viewers see *be right back*.
+pub fn set_quiet(hub: &Shared, on: bool, by: &str) {
+    let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
+    if on == h.quiet.is_some() {
+        return;
+    }
+    let mark = dir(&h.state).join("quiet");
+    if on {
+        h.quiet = Some(by.to_string());
+        let _ = write_private(&mark, by.as_bytes());
+        h.layout_before = Some(h.live["layout"].clone());
+        h.live["caption"] = Value::Null;
+        h.live["card"] = Value::Null;
+        h.live["layout"] = json!("brb");
+        h.broadcast(&json!({"t": "hush"}));
+        h.broadcast(&json!({"t": "clear"}));
+    } else {
+        h.quiet = None;
+        let _ = std::fs::remove_file(&mark);
+        h.live["layout"] = h.layout_before.take().unwrap_or_else(|| json!("corner"));
+    }
+    let layout = h.live["layout"].clone();
+    h.broadcast(&json!({"t": "layout", "name": layout}));
+    let quiet = h.quiet.clone();
+    h.broadcast(&json!({"t": "quiet", "by": quiet}));
+}
+
+/// Where the body sits, from the show runner. While the owner has the agent on
+/// quiet it is kept for when they lift it.
+pub fn set_layout(hub: &Shared, name: &str) {
+    let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
+    if h.quiet.is_some() {
+        h.layout_before = Some(json!(name));
+        return;
+    }
+    h.live["layout"] = json!(name);
+    h.broadcast(&json!({"t": "layout", "name": name}));
+}
+
+/// Start sending to the owner's places, the moment OBS streams to this machine.
+pub fn go_live(hub: &Shared) -> Result<(), String> {
+    let (state, live) = {
+        let h = hub.lock().unwrap_or_else(|p| p.into_inner());
+        (h.state.clone(), Arc::clone(&h.golive))
+    };
+    let h2 = Arc::clone(hub);
+    crate::stage_live::start(state, live, Arc::new(move |snap: Value| {
+        if let Ok(mut h) = h2.lock() {
+            h.broadcast(&json!({"t": "live", "live": snap}));
+        }
+    }))
+}
+
+pub fn end_live(hub: &Shared) {
+    let (state, live) = {
+        let h = hub.lock().unwrap_or_else(|p| p.into_inner());
+        (h.state.clone(), Arc::clone(&h.golive))
+    };
+    crate::stage_live::stop(&live);
+    let snap = live_snapshot(&state, &live);
+    if let Ok(mut h) = hub.lock() {
+        h.broadcast(&json!({"t": "live", "live": snap}));
+    }
+}
+
+/// The program `cmd` names: a file that exists, or one on PATH. Windows starts
+/// only an `.exe` by its bare name, so a `.cmd` is found and named in full.
+pub fn program(cmd: &str) -> Option<PathBuf> {
+    let p = Path::new(cmd);
+    if p.components().count() > 1 {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
+    let paths = std::env::var_os("PATH")?;
+    let found = std::env::split_paths(&paths).find_map(|d| exts.iter().map(|e| d.join(format!("{cmd}{e}"))).find(|f| f.is_file()));
+    found
+}
+
+pub fn runnable(cmd: &str) -> bool {
+    program(cmd).is_some()
+}
+
+/// Quiet, and off the air. Says what that did: a stream OBS sends by itself is
+/// OBS's to end.
+pub fn off_air(hub: &Shared, by: &str) -> String {
+    let (state, live, already) = {
+        let h = hub.lock().unwrap_or_else(|p| p.into_inner());
+        (h.state.clone(), Arc::clone(&h.golive), h.quiet.is_some())
+    };
+    set_quiet(hub, true, by);
+    let who = agent_name(&state);
+    // A show ends itself: the runner stops the agent, then what OBS is sending,
+    // and says how that went.
+    let show = {
+        let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
+        h.change_show(|s| s.lift = !already);
+        h.show().map(|s| s.name)
+    };
+    if let Some(name) = show {
+        crate::stage_show::end(hub);
+        return format!("{who} is quiet. Ending {name} and the stream now: I'll say when it's off.");
+    }
+    let was = live.lock().map(|l| l.armed).unwrap_or(false);
+    end_live(hub);
+    if was {
+        format!("Off the air, and {who} is quiet.")
+    } else {
+        format!("{who} is quiet. The stage isn't the one sending your stream, so end it in OBS.")
+    }
+}
+
+/// A few lines for someone who isn't at the desk.
+pub fn how_it_stands(hub: &Shared) -> String {
+    let h = hub.lock().unwrap_or_else(|p| p.into_inner());
+    let views = h.clients.iter().filter(|c| c.role == "view" && c.name != "desk preview").count();
+    let guard = match (crate::stage_guard::engine(&load_config(&h.state)), &h.guard_down) {
+        (crate::stage_guard::Engine::None, _) => "off".to_string(),
+        (_, Some(why)) => format!("not answering ({why})"),
+        _ => "on".into(),
+    };
+    let last = h.said.back().map(|l| format!("\nLast line: {l}")).unwrap_or_default();
+    let stopped = h.stopped.back()
+        .map(|s| format!("\nLast stopped: {} ({})", s["text"].as_str().unwrap_or(""), s["why"].as_str().unwrap_or("")))
+        .unwrap_or_default();
+    let sending = h.golive.lock().map(|l| l.armed).unwrap_or(false);
+    let show = h.show.as_ref()
+        .map(|s| format!("\n{}: {}, {} minutes left in this part.", s.name, s.part, s.until.saturating_sub(now_secs()).div_ceil(60)))
+        .unwrap_or_default();
+    format!("{} is {}.\nOn {views} screen{}. Sending: {}.\nSafety check: {guard}.{show}{last}{stopped}",
+            agent_name(&h.state), if h.quiet.is_some() { "quiet" } else { "talking" }, if views == 1 { "" } else { "s" },
+            if sending { "on" } else { "off, or from OBS itself" })
 }
 
 /// A platform took messages down: one by its own id, or everything one viewer
@@ -914,14 +1480,18 @@ pub fn chat_in(hub: &Shared, platform: &str, from: &str, login: &str, badge: &st
 pub fn chat_forget(hub: &Shared, pid: Option<&str>, login: Option<&str>) {
     let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
     let mut ids = Vec::new();
+    let hit = |m: &Value| match (pid, login) {
+        (Some(p), _) => m["pid"] == json!(p),
+        (None, Some("*")) => true,
+        (None, Some(l)) => m["login"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(l)),
+        (None, None) => false,
+    };
+    // The safety check may still have it: it never comes out the other side.
+    h.guard_q.retain(|m| !hit(m));
+    let reading: Vec<Value> = h.guard_reading.iter().filter(|m| hit(m)).map(|m| m["id"].clone()).collect();
+    h.guard_gone.extend(reading);
     for m in h.chat.iter_mut() {
-        let hit = match (pid, login) {
-            (Some(p), _) => m["pid"] == json!(p),
-            (None, Some("*")) => true,
-            (None, Some(l)) => m["login"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(l)),
-            (None, None) => false,
-        };
-        if hit && m["state"] != "dropped" {
+        if hit(m) && m["state"] != "dropped" {
             m["state"] = json!("dropped");
             ids.push(m["id"].clone());
         }
@@ -1001,7 +1571,7 @@ pub fn origin() -> String {
 fn persist(h: &Hub) {
     let mut cfg = h.cfg.clone();
     let disk = load_config(&h.state);
-    for k in ["voice", "hearing"] {
+    for k in ["voice", "hearing", "guard", "phone", "show_obs_port"] {
         match disk.get(k) {
             Some(v) => cfg[k] = v.clone(),
             None => {
@@ -1177,9 +1747,12 @@ pub fn token_ok(given: Option<&str>, token: &str) -> bool {
     g.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
+/// ⚠ A page here connects to this hub and nowhere else. The face tracker's code
+/// reports usage to Google if it can (`stage_tracking.rs`), so `connect-src`
+/// never gains another host. `wasm-unsafe-eval` is for that tracker's wasm.
 fn respond(s: &mut TcpStream, code: &str, ctype: &str, body: &[u8], port: u16) {
     let csp = format!(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
          img-src 'self' blob: data:; media-src 'self' blob:; \
          connect-src 'self' blob: ws://127.0.0.1:{port} ws://localhost:{port}; \
          frame-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
@@ -1240,6 +1813,11 @@ fn read_body(r: &mut BufReader<TcpStream>, req: &Request, max: usize) -> Result<
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).map_err(|_| "400 Bad Request")?;
     Ok(body)
+}
+
+/// A JSON body, or null for none or a bad one.
+fn json_body(r: &mut BufReader<TcpStream>, req: &Request) -> Value {
+    read_body(r, req, BODY_MAX).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 fn handle(stream: TcpStream, hub: Shared) {
@@ -1341,8 +1919,7 @@ fn handle(stream: TcpStream, hub: Shared) {
                     if patch.get("model").is_some() {
                         h.live["expressions"] = json!([]);
                     }
-                    let snap = h.snapshot();
-                    h.broadcast(&snap);
+                    h.broadcast_state();
                 }
                 drop(h);
                 if readers_moved {
@@ -1400,6 +1977,89 @@ fn handle(stream: TcpStream, hub: Shared) {
             }
             None => respond_json(&mut w, "400 Bad Request", &json!({"t": "error", "why": "a JSON object"}), port),
         },
+        // The owner's stop (`set_quiet`). A route and not an op: a driver's
+        // ops are the agent's to ask for, and this is not.
+        ("POST", "/quiet") => {
+            let body = json_body(&mut r, &req);
+            let by = clean_text(body["by"].as_str().unwrap_or("the desk"), NAME_MAX);
+            let said = match (body["on"].as_bool(), body["end"].as_bool()) {
+                (_, Some(true)) => json!(off_air(&hub, &by)),
+                (Some(on), _) => {
+                    set_quiet(&hub, on, &by);
+                    Value::Null
+                }
+                _ => return respond_json(&mut w, "400 Bad Request", &json!({"t": "error", "why": "`on`: true or false"}), port),
+            };
+            respond_json(&mut w, "200 OK", &json!({"t": "ack", "said": said}), port)
+        }
+        // The safety check, from the desk: Claude with a key, or off. A command
+        // is the CLI's to set, like the voice's.
+        ("POST", "/guard") => {
+            let body = json_body(&mut r, &req);
+            let state = hub.lock().map(|h| h.state.clone()).unwrap_or_default();
+            let reply = match crate::stage_guard::set(&state, body["engine"].as_str().unwrap_or(""), body["key"].as_str()) {
+                Ok(()) => json!({"t": "ack"}),
+                Err(why) => json!({"t": "error", "why": why}),
+            };
+            if let Ok(mut h) = hub.lock() {
+                if reply["t"] == "ack" {
+                    h.guard_down = None;
+                }
+                h.broadcast_state();
+            }
+            respond_json(&mut w, "200 OK", &reply, port)
+        }
+        // The stop button on a phone (`stage_phone.rs`): a bot's token in, a
+        // code out; no token forgets it.
+        ("POST", "/phone") => {
+            let body = json_body(&mut r, &req);
+            let reply = match body["token"].as_str() {
+                Some(t) => crate::stage_phone::pair(&hub, t),
+                None => {
+                    crate::stage_phone::off(&hub);
+                    json!({"t": "ack"})
+                }
+            };
+            refresh(&hub);
+            respond_json(&mut w, "200 OK", &reply, port)
+        }
+        // The show runner (`stage_show.rs`), from the desk. The agent's command
+        // isn't settable here: the CLI's alone, like the voice's.
+        ("POST", "/show") => {
+            use crate::stage_show as show;
+            let body = json_body(&mut r, &req);
+            let state = hub.lock().map(|h| h.state.clone()).unwrap_or_default();
+            let name = body["name"].as_str().unwrap_or("");
+            let done = match body["act"].as_str().unwrap_or("") {
+                "start" => show::begin(&hub, name, body["rehearse"] == true, show::Pace::REAL).map(|_| Value::Null),
+                "check" => show::check(&hub, &state, name).map(|w| json!(w)),
+                "end" if show::end(&hub) => Ok(Value::Null),
+                "end" => Err("no show is on".into()),
+                "skip" => show::skip(&state).map(|n| json!(n)).ok_or_else(|| "no show is left today".into()),
+                "keep" => show::keep(&state, &body["show"]),
+                "remove" => show::remove(&state, name).map(|_| Value::Null),
+                "obs" => crate::stage_obs::save_password(&state, body["password"].as_str().unwrap_or(""))
+                    .and_then(|_| crate::stage_obs::Obs::connect(&state)?.scenes()).map(|s| json!(s)),
+                _ => Err("act is check, start, end, skip, keep, remove or obs".into()),
+            };
+            refresh(&hub);
+            respond_json(&mut w, "200 OK", &match done {
+                Ok(v) => json!({"t": "ack", "got": v}),
+                Err(why) => json!({"t": "error", "why": why}),
+            }, port)
+        }
+        // The face tracker, for the desk's webcam: fetched once, then served.
+        ("POST", "/you/tracker") => {
+            let reply = crate::stage_tracking::get_tracker(&hub);
+            respond_json(&mut w, "200 OK", &reply, port)
+        }
+        ("GET", p) if p.starts_with("/you/tracker/") => {
+            let state = hub.lock().map(|h| h.state.clone()).unwrap_or_default();
+            match crate::stage_tracking::tracker_file(&state, &p["/you/tracker/".len()..]) {
+                Some((ctype, b)) => respond(&mut w, "200 OK", ctype, &b, port),
+                None => respond(&mut w, "404 Not Found", "text/plain", b"", port),
+            }
+        }
         // One thing the owner said, as a WAV from the desk's microphone.
         ("POST", "/ears") => match read_body(&mut r, &req, crate::stage_ears::EARS_MAX) {
             Ok(wav) => {
@@ -1432,8 +2092,7 @@ fn handle(stream: TcpStream, hub: Shared) {
             };
             if reply["t"] == "ack" {
                 let _ = save_config(&h.state, &disk);
-                let snap = h.snapshot();
-                h.broadcast(&snap);
+                h.broadcast_state();
             }
             respond_json(&mut w, "200 OK", &reply, port)
         }
@@ -1476,15 +2135,7 @@ fn handle(stream: TcpStream, hub: Shared) {
                     v["record"] = json!(body["on"].as_bool().unwrap_or(true));
                     crate::stage_live::save(&state, &v)
                 }
-                "/live/start" => {
-                    let h2 = Arc::clone(&hub);
-                    let tell: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |snap: Value| {
-                        if let Ok(mut h) = h2.lock() {
-                            h.broadcast(&json!({"t": "live", "live": snap}));
-                        }
-                    });
-                    crate::stage_live::start(state.clone(), Arc::clone(&live), tell)
-                }
+                "/live/start" => go_live(&hub),
                 "/live/stop" => {
                     crate::stage_live::stop(&live);
                     Ok(())
@@ -1578,8 +2229,7 @@ fn handle(stream: TcpStream, hub: Shared) {
             };
             if reply["t"] == "ack" {
                 let _ = save_config(&h.state, &disk);
-                let snap = h.snapshot();
-                h.broadcast(&snap);
+                h.broadcast_state();
             }
             respond_json(&mut w, "200 OK", &reply, port)
         }
@@ -1767,6 +2417,17 @@ pub fn set_config(cfg: &mut Value, patch: &Value, models: &Path) -> Value {
                 }
                 cfg[k] = v.clone();
             }
+            // How the current rigged model is drawn; a VRM and pictures bring
+            // their own look.
+            "look" => {
+                let Some(l) = v.as_str().filter(|l| DRAWN.contains(l)) else {
+                    return json!({"t": "error", "why": "look is anime or plain"});
+                };
+                if cfg["model"]["kind"] != "glb" {
+                    return json!({"t": "error", "why": "look is for a rigged .glb: a VRM and pictures bring their own"});
+                }
+                cfg["model"]["look"] = json!(l);
+            }
             "agent" => {
                 let a = v.as_str().unwrap_or("");
                 let ok = a.is_empty() || (a.len() == 42 && a.starts_with("0x") && a[2..].bytes().all(|b| b.is_ascii_hexdigit()));
@@ -1812,7 +2473,8 @@ pub fn set_config(cfg: &mut Value, patch: &Value, models: &Path) -> Value {
 }
 
 fn socket(stream: TcpStream, leftover: Vec<u8>, hub: Shared, role: &str, name: &str) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(40)));
+    const CALM: Duration = Duration::from_millis(40);
+    let _ = stream.set_read_timeout(Some(CALM));
     let _ = stream.set_nodelay(true);
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(BODY_MAX))
@@ -1825,11 +2487,12 @@ fn socket(stream: TcpStream, leftover: Vec<u8>, hub: Shared, role: &str, name: &
         h.next += 1;
         let role = if ["view", "drive", "desk"].contains(&role) { role } else { "drive" };
         h.clients.push(Client { id, role: role.into(), name: clean_text(name, NAME_MAX), tx });
-        let snap = h.snapshot();
+        let snap = h.snapshot_for(role);
         let _ = ws.send(Message::text(snap.to_string()));
         h.broadcast(&json!({"t": "clients", "clients": snap["clients"]}));
         id
     };
+    let mut hurried = false;
     loop {
         match ws.read() {
             Ok(Message::Text(t)) => {
@@ -1855,6 +2518,12 @@ fn socket(stream: TcpStream, leftover: Vec<u8>, hub: Shared, role: &str, name: &
         }
         let mut dead = false;
         while let Ok(out) = rx.try_recv() {
+            // While you are the avatar, look for the next frame sooner: it
+            // would otherwise wait out this page's read.
+            if out.contains("\"t\":\"you\"") != hurried {
+                hurried = !hurried;
+                let _ = ws.get_ref().set_read_timeout(Some(if hurried { CALM / 5 } else { CALM }));
+            }
             if ws.send(Message::text(out)).is_err() {
                 dead = true;
                 break;
@@ -1866,6 +2535,11 @@ fn socket(stream: TcpStream, leftover: Vec<u8>, hub: Shared, role: &str, name: &
     }
     let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
     h.clients.retain(|c| c.id != id);
+    // The desk closed while its owner was the avatar: the body is its own again.
+    if h.you == Some(id) {
+        h.you = None;
+        h.broadcast(&json!({"t": "you", "on": false}));
+    }
     let clients = h.snapshot()["clients"].clone();
     h.broadcast(&json!({"t": "clients", "clients": clients}));
     drop(h);
@@ -1881,6 +2555,7 @@ pub fn spawn(state: &Path, port: u16) -> std::io::Result<(Shared, u16)> {
     let h2 = Arc::clone(&hub);
     std::thread::spawn(move || serve(listener, h2));
     restart_readers(&hub);
+    crate::stage_phone::start(&hub);
     Ok((hub, port))
 }
 
